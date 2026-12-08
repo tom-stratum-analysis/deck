@@ -1,5 +1,6 @@
 //! WebSocket gateway: one tokio task per connection, seq envelopes,
-//! join/leave/resume, app-level pings, per-connection inbound rate limit.
+//! join/leave/resume, app-level pings, per-connection inbound rate limit,
+//! and the C4 ephemeral events (typing, presence).
 //!
 //! Client auth: `?access_token=` query param. The token IS the session
 //! credential (in-memory session map, see `sessions`) — no other plaintext
@@ -10,12 +11,24 @@
 //! Frame protocol (JSON):
 //!   client -> server: {type:"join",channel_id} / {type:"leave",channel_id}
 //!                     {type:"resume",channels:[{channel_id,last_seq}]}
-//!   server -> client: {type:"join_ok"/"leave_ok",channel_id}
+//!                     {type:"typing",channel_id,on}          (C4, ephemeral)
+//!   server -> client: {type:"join_ok",channel_id,online:[user_ids]}
+//!                     {type:"leave_ok",channel_id}
 //!                     {type:"message",channel_id,seq,ts_ms,body:<message json>}
 //!                     {type:"replay",channel_id,seq,ts_ms,body}  (resume)
 //!                     {type:"replay_done",channel_id}
 //!                     {type:"gap",channel_id,last_seq}           (REST-fetch)
+//!                     {type:"typing",channel_id,ts_ms,body:{user_id,on}}
+//!                     {type:"presence",channel_id,ts_ms,
+//!                       body:{user_id,online,online_count}}
 //!                     {type:"rate_limited"}  {type:"error",message}
+//!
+//! Ephemeral events (typing/presence; reactions arrive from the REST layer)
+//! carry `seq = 0`, are never persisted, and never enter the hub's ring:
+//! the seq path (message/replay/gap/resume) is untouched by them. Typing is
+//! broadcast to the channel but each connection's forwarder drops copies
+//! destined for its own user (you already know you are typing); presence is
+//! broadcast to everyone, including the joiner/leaver.
 //!
 //! Pings: tungstenite answers protocol pings automatically (client pings are
 //! tolerated). App level: the server pings every 25 s and closes after 2
@@ -29,6 +42,7 @@ use std::time::{Duration, Instant};
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
 use axum::response::Response;
+use chrono::Utc;
 use futures_util::StreamExt;
 use governor::{DefaultDirectRateLimiter, Quota};
 use serde::Deserialize;
@@ -86,13 +100,13 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
 
     // Auth: session-map lookup. Missing/invalid token -> close 4401 before
     // any frame is processed, so no unauthenticated frame is ever seen in
-    // the loop.
-    let authed = params
+    // the loop. The user is resolved once: typing/presence frames are
+    // per-user, not per-connection.
+    let user_id = params
         .access_token
         .as_deref()
-        .and_then(|t| state.sessions.lookup(t))
-        .is_some();
-    if !authed {
+        .and_then(|t| state.sessions.lookup(t));
+    let Some(user_id) = user_id else {
         let _ = socket
             .send(Message::Close(Some(CloseFrame {
                 code: CLOSE_UNAUTHENTICATED,
@@ -100,7 +114,7 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
             })))
             .await;
         return;
-    }
+    };
 
     let limiter = DefaultDirectRateLimiter::direct(
         Quota::per_second(NonZeroU32::new(FRAME_RATE_PER_SEC).expect("non-zero"))
@@ -131,9 +145,17 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
                     }
                     Message::Text(t) => {
                         last_peer_frame = Instant::now();
-                        if process_frame(t.as_str(), &state, &mut channels, &out_tx, &limiter, &mut socket)
-                            .await
-                            == Outcome::Drop
+                        if process_frame(
+                            t.as_str(),
+                            &state,
+                            user_id,
+                            &mut channels,
+                            &out_tx,
+                            &limiter,
+                            &mut socket,
+                        )
+                        .await
+                        == Outcome::Drop
                         {
                             break;
                         }
@@ -141,9 +163,17 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
                     Message::Binary(b) => {
                         last_peer_frame = Instant::now();
                         let text = String::from_utf8_lossy(&b);
-                        if process_frame(&text, &state, &mut channels, &out_tx, &limiter, &mut socket)
-                            .await
-                            == Outcome::Drop
+                        if process_frame(
+                            &text,
+                            &state,
+                            user_id,
+                            &mut channels,
+                            &out_tx,
+                            &limiter,
+                            &mut socket,
+                        )
+                        .await
+                        == Outcome::Drop
                         {
                             break;
                         }
@@ -174,6 +204,16 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
             }
         }
     }
+
+    // Leave every joined channel BEFORE dropping: forwarders end when
+    // `channels` falls out of scope, but other members watching the channel
+    // still owe a presence-offline event for this user's last connection.
+    for cid in channels.keys() {
+        if state.hub.user_left(*cid, user_id) {
+            broadcast_presence(&state, *cid, user_id, false);
+        }
+    }
+
     let _ = socket.send(Message::Close(None)).await;
     // `channels` dropped here: forwarder tasks end.
 }
@@ -181,8 +221,11 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
 /// Add `cid` to the connection's channel set and start forwarding its hub
 /// broadcasts into the bounded outbound queue. The map value is a watch
 /// sender that stops the forwarder when dropped (leave / connection end).
+/// `user_id` lets the forwarder drop ephemeral typing echoes addressed to
+/// its own user.
 fn join_channel(
     state: &AppState,
+    user_id: Uuid,
     cid: Uuid,
     channels: &mut HashMap<Uuid, tokio::sync::watch::Sender<bool>>,
     out_tx: &tokio::sync::mpsc::Sender<Envelope>,
@@ -193,6 +236,7 @@ fn join_channel(
     let rx = state.hub.subscribe(cid);
     let (alive_tx, alive_rx) = tokio::sync::watch::channel(true);
     let out_tx = out_tx.clone();
+    let self_id = user_id.to_string();
     // One forwarder task per joined channel. Backpressure: a stalled client
     // blocks this forwarder (its broadcast receiver lags and SKIPS missed
     // envelopes by design — the client resumes via ring/REST), never the
@@ -204,6 +248,17 @@ fn join_channel(
             tokio::select! {
                 res = rx.recv() => match res {
                     Ok(env) => {
+                        // Ephemeral typing events never echo back to their
+                        // sender (Slack behavior: you see OTHERS typing).
+                        if env.r#type == "typing"
+                            && env
+                                .body
+                                .get("user_id")
+                                .and_then(|v| v.as_str())
+                                == Some(self_id.as_str())
+                        {
+                            continue;
+                        }
                         if out_tx.send(env).await.is_err() {
                             break; // main loop is gone
                         }
@@ -218,6 +273,26 @@ fn join_channel(
         }
     });
     channels.insert(cid, alive_tx);
+}
+
+/// Ephemeral presence event for a join/leave transition (seq-less, never
+/// persisted, never replayed). `online_count` = distinct users currently
+/// connected on the channel, taken AFTER the transition was applied.
+fn broadcast_presence(state: &AppState, cid: Uuid, user_id: Uuid, online: bool) {
+    state.hub.publish_ephemeral(
+        cid,
+        Envelope {
+            r#type: "presence".into(),
+            channel_id: cid,
+            seq: 0, // ephemeral: no seq
+            ts_ms: Utc::now().timestamp_millis(),
+            body: serde_json::json!({
+                "user_id": user_id,
+                "online": online,
+                "online_count": state.hub.online_count(cid),
+            }),
+        },
+    );
 }
 
 /// Send a JSON control frame; `Drop` if the socket write failed.
@@ -235,6 +310,7 @@ async fn send_json(socket: &mut WebSocket, value: &serde_json::Value) -> Outcome
 async fn process_frame(
     raw: &str,
     state: &AppState,
+    user_id: Uuid,
     channels: &mut HashMap<Uuid, tokio::sync::watch::Sender<bool>>,
     out_tx: &tokio::sync::mpsc::Sender<Envelope>,
     limiter: &DefaultDirectRateLimiter,
@@ -265,12 +341,37 @@ async fn process_frame(
                 )
                 .await;
             };
-            join_channel(state, cid, channels, out_tx);
-            send_json(
+            // Presence transition BEFORE subscribing, so the presence event
+            // (published after the join_ok below) is visible to everyone,
+            // this connection included. A re-join of an already-joined
+            // channel is a no-op (join_channel below does nothing), so the
+            // presence count must not increment either — it is decremented
+            // exactly once per joined channel at teardown.
+            let became_online = if channels.contains_key(&cid) {
+                false
+            } else {
+                state.hub.user_joined(cid, user_id)
+            };
+            join_channel(state, user_id, cid, channels, out_tx);
+            // join_ok carries the current presence roster so the freshly
+            // joined client can render avatars immediately; transitions
+            // after this arrive as ephemeral presence events.
+            let o = send_json(
                 socket,
-                &serde_json::json!({ "type": "join_ok", "channel_id": cid }),
+                &serde_json::json!({
+                    "type": "join_ok",
+                    "channel_id": cid,
+                    "online": state.hub.online_users(cid),
+                }),
             )
-            .await
+            .await;
+            if o == Outcome::Drop {
+                return o;
+            }
+            if became_online {
+                broadcast_presence(state, cid, user_id, true);
+            }
+            o
         }
         "leave" => {
             let Some(cid) = channel_id_of(&value) else {
@@ -281,11 +382,18 @@ async fn process_frame(
                 .await;
             };
             if channels.remove(&cid).is_some() {
-                send_json(
+                let o = send_json(
                     socket,
                     &serde_json::json!({ "type": "leave_ok", "channel_id": cid }),
                 )
-                .await
+                .await;
+                if o == Outcome::Drop {
+                    return o;
+                }
+                if state.hub.user_left(cid, user_id) {
+                    broadcast_presence(state, cid, user_id, false);
+                }
+                o
             } else {
                 send_json(
                     socket,
@@ -294,12 +402,46 @@ async fn process_frame(
                 .await
             }
         }
+        "typing" => {
+            // Ephemeral: no persistence, no seq. Deliberately NOT rate
+            // limited beyond the per-connection governor above; the client
+            // throttles its own sends (1.5 s).
+            let Some(cid) = channel_id_of(&value) else {
+                return send_json(
+                    socket,
+                    &serde_json::json!({ "type": "error", "message": "typing requires channel_id (uuid)" }),
+                )
+                .await;
+            };
+            if !channels.contains_key(&cid) {
+                return send_json(
+                    socket,
+                    &serde_json::json!({ "type": "error", "message": "not joined to that channel" }),
+                )
+                .await;
+            }
+            let on = value.get("on").and_then(|o| o.as_bool()).unwrap_or(true);
+            // Broadcast to the channel; each forwarder drops the copy for
+            // its own user, so OTHER members only (Slack behavior).
+            state.hub.publish_ephemeral(
+                cid,
+                Envelope {
+                    r#type: "typing".into(),
+                    channel_id: cid,
+                    seq: 0, // ephemeral: no seq
+                    ts_ms: Utc::now().timestamp_millis(),
+                    body: serde_json::json!({ "user_id": user_id, "on": on }),
+                },
+            );
+            Outcome::Continue
+        }
         "resume" => {
             let items = value
                 .get("channels")
                 .and_then(|c| c.as_array())
                 .cloned()
                 .unwrap_or_default();
+            let mut presence: Vec<(Uuid, bool)> = Vec::new();
             for item in items {
                 let Some(cid) = item
                     .get("channel_id")
@@ -321,8 +463,14 @@ async fn process_frame(
                     .and_then(|s| s.as_i64())
                     .unwrap_or(0)
                     .max(0);
-                // Resume implies interest: join if not already.
-                join_channel(state, cid, channels, out_tx);
+                // Resume implies interest: join if not already. Track
+                // presence transitions so the events go out AFTER the
+                // replay frames (they are direct socket writes and would
+                // otherwise interleave ahead of them).
+                if !channels.contains_key(&cid) {
+                    presence.push((cid, state.hub.user_joined(cid, user_id)));
+                }
+                join_channel(state, user_id, cid, channels, out_tx);
                 match state.hub.replay(cid, last_seq) {
                     Ok(envs) => {
                         for env in envs {
@@ -366,6 +514,13 @@ async fn process_frame(
                             return o;
                         }
                     }
+                }
+            }
+            // Presence for freshly-resumed channels goes out AFTER the
+            // replay/gap frames so resume clients see state changes last.
+            for (cid, became_online) in presence {
+                if became_online {
+                    broadcast_presence(state, cid, user_id, true);
                 }
             }
             Outcome::Continue

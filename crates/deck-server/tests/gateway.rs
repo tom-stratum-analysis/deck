@@ -598,6 +598,384 @@ async fn auth_refresh_flows() {
     assert!(text.contains("deck_connections_active"));
 }
 
+/// C4: threads, reactions, read markers, channel-list unread fields.
+/// One server, sequential flows (each step asserts on the state the previous
+/// step created).
+#[tokio::test]
+async fn c4_threads_reactions_read_markers() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // --- setup: user, channel, joined WS --------------------------------------
+    let email = format!("c4-{}@example.com", Uuid::new_v4());
+    let (access, _, _) = register(&client, &base, &email, "correct-horse-9")
+        .await
+        .expect("register succeeds");
+    let ch_name = format!("c4-{}", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "name": ch_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let channel_id = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut ws = ws_connect(&base, Some(&access)).await.expect("ws connects");
+    ws_send(
+        &mut ws,
+        &serde_json::json!({ "type": "join", "channel_id": channel_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_recv_json(&mut ws).await.unwrap()["type"], "join_ok");
+
+    /// Read frames until one of `types` arrives (ephemeral presence/typing
+    /// frames are interleaved and must be skipped, not asserted as "next").
+    async fn ws_recv_typed(ws: &mut Ws, types: &[&str]) -> Result<serde_json::Value, String> {
+        for _ in 0..50 {
+            let v = ws_recv_json(ws).await?;
+            if types.contains(&v["type"].as_str().unwrap()) {
+                return Ok(v);
+            }
+        }
+        Err("wanted one of {types:?} within 50 frames".into())
+    }
+
+    // --- thread flow -----------------------------------------------------------
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "body": "thread root" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let m = r.json::<serde_json::Value>().await.unwrap()["message"].clone();
+    let root_id = m["id"].as_str().unwrap().to_string();
+    assert_eq!(m["seq"], 1);
+
+    // Reply into the thread (real channel seq, but tagged thread_root_id).
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "body": "first reply", "thread_root_id": root_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "reply accepted");
+    let reply = r.json::<serde_json::Value>().await.unwrap()["message"].clone();
+    let reply_id = reply["id"].as_str().unwrap().to_string();
+    assert_eq!(reply["seq"], 2);
+    assert_eq!(reply["thread_root_id"], root_id);
+
+    // WS: root envelope (seq 1), then reply envelope carrying thread_root_id.
+    let env = ws_recv_typed(&mut ws, &["message"]).await.unwrap();
+    assert_eq!(env["seq"], 1);
+    assert_eq!(env["body"]["id"], root_id);
+    let env = ws_recv_typed(&mut ws, &["message"]).await.unwrap();
+    assert_eq!(env["seq"], 2, "replies consume real channel seq");
+    assert_eq!(
+        env["body"]["thread_root_id"], root_id,
+        "reply envelope carries thread_root_id so clients route it to the pane"
+    );
+
+    // Main list EXCLUDES the reply; the root carries its reply count.
+    let g: serde_json::Value = client
+        .get(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs = g["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1, "replies never appear in the main list");
+    assert_eq!(msgs[0]["id"], root_id);
+    assert_eq!(msgs[0]["thread_reply_count"], 1);
+
+    // Replies endpoint returns the reply (root itself not included).
+    let g: serde_json::Value = client
+        .get(format!(
+            "{base}/channels/{channel_id}/messages/{root_id}/replies"
+        ))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let reps = g["messages"].as_array().unwrap();
+    assert_eq!(reps.len(), 1);
+    assert_eq!(reps[0]["id"], reply_id);
+    assert_eq!(reps[0]["thread_root_id"], root_id);
+    assert_eq!(g["next_since"], serde_json::Value::Null);
+
+    // Forward paging: since=2 returns nothing new.
+    let g: serde_json::Value = client
+        .get(format!(
+            "{base}/channels/{channel_id}/messages/{root_id}/replies?since=2"
+        ))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(g["messages"].as_array().unwrap().is_empty());
+
+    // Unknown thread in this channel -> 404.
+    let e = client
+        .get(format!(
+            "{base}/channels/{channel_id}/messages/{reply_id}/replies"
+        ))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 404, "replies of a reply 404 (flat threads)");
+
+    // Reply to a root that is not in this channel -> 404.
+    let e = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({
+            "body": "orphan reply",
+            "thread_root_id": Uuid::new_v4().to_string()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 404, "unknown thread root rejected");
+
+    // Reply inside a reply (two levels deep) -> 400.
+    let e = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "body": "nested", "thread_root_id": reply_id }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 400, "threads are one level deep");
+
+    // --- reactions -------------------------------------------------------------
+    // Toggle ON.
+    let r = client
+        .post(format!("{base}/messages/{root_id}/reactions"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "emoji": "thumbsup" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["count"], 1);
+
+    // Ephemeral WS reaction event: seq 0 (never enters the ring), full body.
+    let ev = ws_recv_typed(&mut ws, &["reaction"]).await.unwrap();
+    assert_eq!(ev["seq"], 0, "reaction events are ephemeral (no seq)");
+    assert_eq!(ev["channel_id"], channel_id);
+    assert_eq!(ev["body"]["message_id"], root_id);
+    assert_eq!(ev["body"]["emoji"], "thumbsup");
+    assert_eq!(ev["body"]["changed"], true);
+    assert_eq!(ev["body"]["count"], 1);
+    assert!(ev["body"]["user_id"].as_str().unwrap().len() == 36);
+
+    // Toggle OFF (POST again).
+    let r = client
+        .post(format!("{base}/messages/{root_id}/reactions"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "emoji": "thumbsup" }))
+        .send()
+        .await
+        .unwrap();
+    let v = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(v["changed"], true);
+    assert_eq!(v["count"], 0);
+    let ev = ws_recv_typed(&mut ws, &["reaction"]).await.unwrap();
+    assert_eq!(ev["body"]["count"], 0);
+
+    // DELETE without an existing reaction -> changed:false, no error.
+    let r = client
+        .delete(format!("{base}/messages/{root_id}/reactions"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "emoji": "thumbsup" }))
+        .send()
+        .await
+        .unwrap();
+    let v = r.json::<serde_json::Value>().await.unwrap();
+    assert_eq!(v["changed"], false);
+    assert_eq!(v["count"], 0);
+
+    // Validation: empty emoji -> 400; over 64 chars -> 400.
+    for bad in [String::new(), "x".repeat(65)] {
+        let e = client
+            .post(format!("{base}/messages/{root_id}/reactions"))
+            .bearer_auth(&access)
+            .json(&serde_json::json!({ "emoji": bad }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(e.status(), 400, "invalid emoji rejected");
+    }
+
+    // 50 distinct reactions are allowed; the 51st distinct one -> 409.
+    for i in 0..50 {
+        let r = client
+            .post(format!("{base}/messages/{root_id}/reactions"))
+            .bearer_auth(&access)
+            .json(&serde_json::json!({ "emoji": format!("e{i:02}") }))
+            .send()
+            .await
+            .unwrap();
+        assert!(r.status().is_success(), "reaction {i} accepted");
+    }
+    let e = client
+        .post(format!("{base}/messages/{root_id}/reactions"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "emoji": "overflow" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 409, "51st distinct reaction conflicts");
+
+    // The reaction list on the root reflects the 50 kept reactions.
+    let g: serde_json::Value = client
+        .get(format!(
+            "{base}/channels/{channel_id}/messages?since=0&limit=10"
+        ))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let root = g["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["id"] == root_id)
+        .unwrap();
+    assert_eq!(root["reactions"].as_array().unwrap().len(), 50);
+
+    // --- read markers -----------------------------------------------------------
+    // No read yet: the channel list shows the full unread state.
+    let g: serde_json::Value = client
+        .get(format!("{base}/channels"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch = g["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == channel_id)
+        .unwrap()
+        .clone();
+    assert_eq!(ch["last_message_seq"], 2);
+    assert_eq!(ch["last_read_seq"], 0);
+    assert_eq!(ch["unread_count"], 2);
+    assert_eq!(
+        ch["thread_reply_count"], 1,
+        "thread replies among unread messages are counted"
+    );
+
+    // Advance the watermark.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/read"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "last_read_seq": 2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["last_read_seq"],
+        2
+    );
+
+    // Monotonic: a LOWER seq is accepted by the endpoint but never moves the
+    // watermark backwards.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/read"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "last_read_seq": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "stale read is accepted, not an error");
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["last_read_seq"],
+        2,
+        "watermark did not move backwards"
+    );
+
+    // Negative seq -> 400.
+    let e = client
+        .post(format!("{base}/channels/{channel_id}/read"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "last_read_seq": -1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 400);
+
+    // Now fully read: unread_count drops to 0.
+    let g: serde_json::Value = client
+        .get(format!("{base}/channels"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let ch = g["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == channel_id)
+        .unwrap();
+    assert_eq!(ch["last_read_seq"], 2);
+    assert_eq!(ch["unread_count"], 0);
+    assert_eq!(ch["thread_reply_count"], 0);
+
+    // Non-member cannot read-mark (second user, not in this channel).
+    let email2 = format!("c4-{}@example.com", Uuid::new_v4());
+    let (access2, _, _) = register(&client, &base, &email2, "correct-horse-9")
+        .await
+        .unwrap();
+    let e = client
+        .post(format!("{base}/channels/{channel_id}/read"))
+        .bearer_auth(&access2)
+        .json(&serde_json::json!({ "last_read_seq": 2 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 403, "non-members cannot set read markers");
+}
+
 /// User directory: GET /users lists the registered user when authenticated
 /// (the web shell resolves message authors against it) and 401s otherwise.
 #[tokio::test]

@@ -17,6 +17,14 @@ export interface DeckSocketCallbacks {
   onGap: (channelId: string, lastSeq: number) => void;
   /** The server dropped our inbound frames: pace ourselves. */
   onRateLimited: () => void;
+  /** C4: join acknowledged; `online` = current presence roster for the channel. */
+  onJoinOk?: (channelId: string, online: string[]) => void;
+  /** C4 ephemeral (seq-less): others typing in the channel. */
+  onTyping?: (env: WsFrame) => void;
+  /** C4 ephemeral (seq-less): a user's presence changed on the channel. */
+  onPresence?: (env: WsFrame) => void;
+  /** C4 ephemeral (seq-less): a reaction was toggled on a message. */
+  onReaction?: (env: WsFrame) => void;
   /** Server protocol error frame (the connection continues). */
   onProtocolError?: (message: string) => void;
   /** Server closed us with 4401 (bad/revoked token): rotate + reconnect. */
@@ -73,6 +81,18 @@ export class DeckSocket {
     if (this.machine.phase === "open" || this.machine.phase === "resuming") {
       this.emit({ type: "join", channelId, lastSeq });
     }
+  }
+
+  /**
+   * C4: broadcast our typing state (ephemeral; the server forwards it to
+   * OTHER members only and never echoes it back). Callers throttle their
+   * own sends (1.5 s) — the server applies only the per-connection frame
+   * governor.
+   */
+  sendTyping(channelId: string, on: boolean): void {
+    if (this.stopped) return;
+    if (this.machine.phase !== "open" && this.machine.phase !== "resuming") return;
+    this.ws?.send(JSON.stringify({ type: "typing", channel_id: channelId, on }));
   }
 
   /**
@@ -140,6 +160,29 @@ export class DeckSocket {
           this.emit({ type: "gap", channelId: env.channel_id });
         }
         break;
+      case "join_ok":
+        if (env.channel_id) {
+          this.opts.callbacks.onJoinOk?.(env.channel_id, env.online ?? []);
+        }
+        break;
+      // C4 ephemeral frames (seq = 0, never replayed, never persisted):
+      // dispatch to the UI callbacks and route them through the machine as
+      // pure no-op events (the machine proves they can't disturb the seq
+      // machinery; see machine.test.ts).
+      case "typing":
+      case "presence":
+      case "reaction": {
+        if (!env.channel_id) break;
+        if (env.type === "typing") this.opts.callbacks.onTyping?.(env);
+        else if (env.type === "presence") this.opts.callbacks.onPresence?.(env);
+        else this.opts.callbacks.onReaction?.(env);
+        this.emit({
+          type: "ephemeral",
+          channelId: env.channel_id,
+          kind: env.type as "typing" | "presence" | "reaction",
+        });
+        break;
+      }
       case "rate_limited":
         this.opts.callbacks.onRateLimited();
         break;
@@ -147,7 +190,7 @@ export class DeckSocket {
         this.opts.callbacks.onProtocolError?.(env.message ?? "protocol error");
         break;
       default:
-        break; // join_ok / leave_ok / unknown: nothing to do in C3
+        break; // leave_ok / unknown: nothing to do
     }
   }
 

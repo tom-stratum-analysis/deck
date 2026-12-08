@@ -89,6 +89,10 @@ async fn serve() -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
+    // Visible before the connect attempt: a boot that is about to wait on
+    // the database says so up front. Never log the URL itself (it may
+    // carry credentials) — host:port at most, and here nothing.
+    println!("deck: connecting to Postgres…");
     let pool = match db::connect(&pg_url).await {
         Ok(p) => p,
         Err(e) => {

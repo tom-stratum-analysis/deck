@@ -1,4 +1,13 @@
-import type { Channel, DirectoryUser, Message, MessagePage, TokenPair, User } from "./types";
+import type {
+  Channel,
+  DirectoryUser,
+  Message,
+  MessagePage,
+  ReactionResult,
+  ThreadPage,
+  TokenPair,
+  User,
+} from "./types";
 
 /**
  * REST client for the deck API.
@@ -170,12 +179,61 @@ export class Api {
     return this.request<MessagePage>(`/channels/${channelId}/messages?${params.toString()}`);
   }
 
-  async postMessage(channelId: string, body: string): Promise<Message> {
+  async postMessage(channelId: string, body: string, threadRootId?: string): Promise<Message> {
     const v = await this.request<{ message: Message }>(`/channels/${channelId}/messages`, {
       method: "POST",
-      json: { body },
+      json: threadRootId ? { body, thread_root_id: threadRootId } : { body },
     });
     return v.message;
+  }
+
+  /**
+   * C4: thread replies, oldest first, forward-paged. `since` (exclusive)
+   * continues from the previous page's max seq. The root message itself is
+   * NOT included — the caller already owns it.
+   */
+  async threadReplies(
+    channelId: string,
+    threadId: string,
+    cursor: { since?: number; limit?: number },
+  ): Promise<ThreadPage> {
+    const params = new URLSearchParams();
+    if (cursor.since !== undefined) params.set("since", String(cursor.since));
+    if (cursor.limit !== undefined) params.set("limit", String(cursor.limit));
+    const qs = params.toString();
+    return this.request<ThreadPage>(`/channels/${channelId}/messages/${threadId}/replies${qs ? `?${qs}` : ""}`);
+  }
+
+  /**
+   * C4: advance the read watermark (server-side monotonic — a lower seq is
+   * accepted but never moves it backwards). Returns the stored watermark.
+   */
+  async markRead(channelId: string, lastReadSeq: number): Promise<number> {
+    const v = await this.request<{ last_read_seq: number }>(`/channels/${channelId}/read`, {
+      method: "POST",
+      json: { last_read_seq: lastReadSeq },
+    });
+    return v.last_read_seq;
+  }
+
+  /**
+   * C4: toggle a reaction (add, or remove when it is already the caller's).
+   * 409 when the message has the 50-distinct-emoji cap and the toggle would
+   * add a new emoji.
+   */
+  async toggleReaction(messageId: string, emoji: string): Promise<ReactionResult> {
+    return this.request<ReactionResult>(`/messages/${messageId}/reactions`, {
+      method: "POST",
+      json: { emoji },
+    });
+  }
+
+  /** C4: explicit reaction removal (no-op `changed:false` if not reacted). */
+  async removeReaction(messageId: string, emoji: string): Promise<ReactionResult> {
+    return this.request<ReactionResult>(`/messages/${messageId}/reactions`, {
+      method: "DELETE",
+      json: { emoji },
+    });
   }
 
   /** Login (no bearer needed; no 401 retry). */

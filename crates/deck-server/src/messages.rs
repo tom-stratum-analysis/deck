@@ -15,16 +15,33 @@ use crate::hub::Envelope;
 
 /// Maximum message body length (chars).
 pub const MAX_MESSAGE_LEN: usize = 40_000;
+/// One reaction on a message. `user_ids` (not a per-user `me` flag) keeps
+/// the shared REST/WS body neutral: the same broadcast envelope must serve
+/// every channel member, and each client derives "I reacted" locally.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReactionJson {
+    pub emoji: String,
+    pub count: i64,
+    pub user_ids: Vec<Uuid>,
+}
 
 /// The message JSON shape shared by REST responses and WS envelopes.
+///
+/// Thread shape (C4): a root message has `thread_root_id: null`; replies
+/// point at their root. Main-channel lists never contain replies — a reply's
+/// WS envelope DOES arrive (with its real channel seq) and carries
+/// `thread_root_id` so clients route it into the open thread pane.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageJson {
     pub id: String,
     pub channel_id: Uuid,
     pub seq: i64,
     pub thread_root_id: Option<String>,
+    /// Replies to this message so far (0 on a reply row; flat threads).
+    pub thread_reply_count: i64,
     pub user_id: Uuid,
     pub body: String,
+    pub reactions: Vec<ReactionJson>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -38,19 +55,89 @@ type MessageRow = (
     DateTime<Utc>,
 );
 
+/// A bare row; reactions/counts are attached in batched follow-up queries
+/// (one per page, not one per row).
 fn row_to_json(row: MessageRow) -> MessageJson {
     MessageJson {
         id: row.0,
         channel_id: row.1,
         seq: row.2,
         thread_root_id: row.3,
+        thread_reply_count: 0,
         user_id: row.4,
         body: row.5,
+        reactions: Vec::new(),
         created_at: row.6,
     }
 }
 
-/// Channel JSON for GET/POST /channels.
+/// Batch-load reactions for a page of message ids (one indexed query).
+async fn reactions_for(
+    pool: &PgPool,
+    ids: &[String],
+) -> Result<std::collections::HashMap<String, Vec<ReactionJson>>, ApiError> {
+    let mut out = std::collections::HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<(String, String, i32, String)> = sqlx::query_as(
+        "SELECT message_id, emoji, count(*)::int, array_to_json(array_agg(user_id))::text
+         FROM reactions
+         WHERE message_id = ANY($1)
+         GROUP BY message_id, emoji
+         ORDER BY count(*) DESC, emoji",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    for (message_id, emoji, count, user_ids_json) in rows {
+        let user_ids: Vec<Uuid> = serde_json::from_str(&user_ids_json).unwrap_or_default();
+        out.entry(message_id).or_default().push(ReactionJson {
+            emoji,
+            count: count as i64,
+            user_ids,
+        });
+    }
+    Ok(out)
+}
+
+/// Reply counts for a page of root messages (one indexed query; a root with
+/// zero replies is simply absent from the map).
+async fn reply_counts_for(
+    pool: &PgPool,
+    channel_id: Uuid,
+    root_ids: &[String],
+) -> Result<std::collections::HashMap<String, i64>, ApiError> {
+    let mut out = std::collections::HashMap::new();
+    if root_ids.is_empty() {
+        return Ok(out);
+    }
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT thread_root_id, count(*)
+         FROM messages
+         WHERE channel_id = $1 AND thread_root_id = ANY($2)
+         GROUP BY thread_root_id",
+    )
+    .bind(channel_id)
+    .bind(root_ids)
+    .fetch_all(pool)
+    .await?;
+    for (root_id, count) in rows {
+        out.insert(root_id, count);
+    }
+    Ok(out)
+}
+
+/// Channel JSON for GET /channels — annotated with the requesting user's
+/// unread state (C4):
+/// - `last_message_seq`: newest seq in the channel (= channels_seq.next_seq - 1);
+/// - `last_read_seq`: the user's read watermark (0 = never read);
+/// - `unread_count`: messages with seq > watermark, capped at 100;
+/// - `thread_reply_count`: thread replies among those, capped at 100.
+///
+/// This single query is the documented source for the sidebar unread badges
+/// (badge = min(count, 99) + "+", kept live client-side via WS message
+/// envelopes); a dedicated per-channel endpoint was deliberately NOT added.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelJson {
     pub id: Uuid,
@@ -58,9 +145,23 @@ pub struct ChannelJson {
     pub is_private: bool,
     pub topic: Option<String>,
     pub team_id: Option<Uuid>,
+    pub last_message_seq: i64,
+    pub last_read_seq: i64,
+    pub unread_count: i64,
+    pub thread_reply_count: i64,
 }
 
-type ChannelRow = (Uuid, String, bool, Option<String>, Option<Uuid>);
+type ChannelRow = (
+    Uuid,
+    String,
+    bool,
+    Option<String>,
+    Option<Uuid>,
+    i64,
+    i64,
+    i64,
+    i64,
+);
 
 /// Resolve the Bearer token to a user id, or 401.
 fn user_from_token(state: &AppState, token: &str) -> Result<Uuid, ApiError> {
@@ -112,6 +213,29 @@ pub async fn post_message(
     }
     ensure_member(&state.pool, channel_id, user_id).await?;
 
+    // Thread-root validation (C4): the root must exist in THIS channel
+    // (404), and threads are flat — a reply cannot anchor a thread of its
+    // own (400). The FK check below stays as a safety net.
+    if let Some(root_id) = &thread_root_id {
+        let (root_count, root_is_reply): (i64, i64) = sqlx::query_as(
+            "SELECT count(*), count(*) FILTER (WHERE thread_root_id IS NOT NULL)
+             FROM messages
+             WHERE id = $1 AND channel_id = $2",
+        )
+        .bind(root_id)
+        .bind(channel_id)
+        .fetch_one(&state.pool)
+        .await?;
+        if root_count == 0 {
+            return Err(ApiError::not_found("thread root not found in this channel"));
+        }
+        if root_is_reply > 0 {
+            return Err(ApiError::bad_request(
+                "cannot reply inside a thread reply (threads are one level deep)",
+            ));
+        }
+    }
+
     // INSERT-then-broadcast: seq comes from next_channel_seq() (per-channel
     // row lock), the commit precedes the hub publish, so every envelope's
     // seq is durable before any client sees it.
@@ -150,8 +274,11 @@ pub async fn post_message(
         channel_id,
         seq,
         thread_root_id: thread_root_id.clone(),
+        // Fresh: zero replies, zero reactions (nobody can have reacted yet).
+        thread_reply_count: 0,
         user_id,
         body: body.clone(),
+        reactions: Vec::new(),
         created_at,
     };
     state
@@ -204,6 +331,10 @@ pub struct ListParams {
 ///   messages with seq < before, still oldest-first — used for the initial
 ///   UI load and "load older" (before = current oldest seq).
 ///
+/// C4: the main list EXCLUDES thread replies (`thread_root_id IS NULL`) —
+/// replies live in the thread pane (GET .../{thread_id}/replies). Each
+/// message carries its `reactions` and, for roots, `thread_reply_count`.
+///
 /// `next_before` = the continuation cursor when the page is full: in
 /// resume mode the page's max seq (continue with since=next_before), in
 /// latest-page mode the page's min seq (continue with before=next_before).
@@ -225,6 +356,7 @@ pub async fn get_messages(
                 "SELECT id, channel_id, seq, thread_root_id, user_id, body, created_at
              FROM messages
              WHERE channel_id = $1 AND seq > $2 AND seq < $3
+               AND thread_root_id IS NULL
              ORDER BY seq DESC
              LIMIT $4",
             )
@@ -240,6 +372,7 @@ pub async fn get_messages(
                 "SELECT id, channel_id, seq, thread_root_id, user_id, body, created_at
              FROM messages
              WHERE channel_id = $1 AND seq > $2
+               AND thread_root_id IS NULL
              ORDER BY seq ASC
              LIMIT $3",
             )
@@ -256,6 +389,19 @@ pub async fn get_messages(
     if before.is_some() {
         messages.reverse();
     }
+    // Batched attachments (two indexed queries per page, never per row).
+    let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+    let mut reactions = reactions_for(&state.pool, &ids).await?;
+    let root_ids: Vec<String> = messages
+        .iter()
+        .filter(|m| m.thread_root_id.is_none())
+        .map(|m| m.id.clone())
+        .collect();
+    let reply_counts = reply_counts_for(&state.pool, channel_id, &root_ids).await?;
+    for m in &mut messages {
+        m.reactions = reactions.remove(&m.id).unwrap_or_default();
+        m.thread_reply_count = reply_counts.get(&m.id).copied().unwrap_or(0);
+    }
     let next_before = if messages.len() as i64 == limit {
         match before {
             Some(_) => messages.first().map(|m| m.seq),
@@ -269,16 +415,95 @@ pub async fn get_messages(
     ))
 }
 
-/// GET /channels — channels the user is a member of (company-wide first).
+/// GET /channels/:id/messages/{thread_id}/replies — one thread's replies,
+/// oldest-first, forward-paged with `since` (exclusive): returns replies
+/// with seq > since, up to `limit` (default 100, max 100).
+///
+/// The ROOT message itself is NOT included — the main list owns it and the
+/// client already has it from the clicked row. `next_since` = the page's max
+/// seq when the page is full (continue with since=next_since), else null.
+/// Member check on the channel; a thread id that does not exist in THIS
+/// channel is 404.
+pub async fn get_thread_replies(
+    State(state): State<AppState>,
+    Bearer(token): Bearer,
+    Path((channel_id, thread_id)): Path<(Uuid, String)>,
+    Query(params): Query<ListParams>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = user_from_token(&state, &token)?;
+    ensure_member(&state.pool, channel_id, user_id).await?;
+    let root_count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 AND channel_id = $2")
+            .bind(&thread_id)
+            .bind(channel_id)
+            .fetch_one(&state.pool)
+            .await?;
+    if root_count == 0 {
+        return Err(ApiError::not_found("thread not found in this channel"));
+    }
+    let since = params.since.unwrap_or(0).max(0);
+    let limit = params.limit.unwrap_or(100).clamp(1, 100);
+
+    let rows: Vec<MessageRow> = sqlx::query_as(
+        "SELECT id, channel_id, seq, thread_root_id, user_id, body, created_at
+         FROM messages
+         WHERE channel_id = $1 AND thread_root_id = $2 AND seq > $3
+         ORDER BY seq ASC
+         LIMIT $4",
+    )
+    .bind(channel_id)
+    .bind(&thread_id)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut messages: Vec<MessageJson> = rows.into_iter().map(row_to_json).collect();
+    let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
+    let mut reactions = reactions_for(&state.pool, &ids).await?;
+    for m in &mut messages {
+        m.reactions = reactions.remove(&m.id).unwrap_or_default();
+        // thread_reply_count stays 0: threads are flat, replies don't thread.
+    }
+    let next_since = if messages.len() as i64 == limit {
+        messages.last().map(|m| m.seq)
+    } else {
+        None
+    };
+    Ok(Json(
+        serde_json::json!({ "messages": messages, "next_since": next_since }),
+    ))
+}
+
+/// GET /channels — channels the user is a member of (company-wide first),
+/// each annotated with the requesting user's unread state. One query; the
+/// unread/thread counts are capped sub-queries (bounded index probes per
+/// channel) so the list stays O(channels), never O(history).
 pub async fn list_channels(
     State(state): State<AppState>,
     Bearer(token): Bearer,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = user_from_token(&state, &token)?;
     let rows: Vec<ChannelRow> = sqlx::query_as(
-        "SELECT c.id, c.name, c.is_private, c.topic, c.team_id
+        "SELECT c.id, c.name, c.is_private, c.topic, c.team_id,
+                COALESCE(cs.next_seq, 1) - 1,
+                COALESCE(lr.last_read_seq, 0),
+                (SELECT count(*) FROM (
+                     SELECT 1 FROM messages mm
+                     WHERE mm.channel_id = c.id
+                       AND mm.seq > COALESCE(lr.last_read_seq, 0)
+                     LIMIT 101
+                 ) capped),
+                (SELECT count(*) FROM (
+                     SELECT 1 FROM messages mm
+                     WHERE mm.channel_id = c.id
+                       AND mm.seq > COALESCE(lr.last_read_seq, 0)
+                       AND mm.thread_root_id IS NOT NULL
+                     LIMIT 101
+                 ) capped)
          FROM channels c
          JOIN channel_members m ON m.channel_id = c.id
+         LEFT JOIN channels_seq cs ON cs.channel_id = c.id
+         LEFT JOIN last_read lr ON lr.channel_id = c.id AND lr.user_id = $1
          WHERE m.user_id = $1
          ORDER BY (c.team_id IS NULL) DESC, c.name",
     )
@@ -287,13 +512,29 @@ pub async fn list_channels(
     .await?;
     let channels: Vec<ChannelJson> = rows
         .into_iter()
-        .map(|(id, name, is_private, topic, team_id)| ChannelJson {
-            id,
-            name,
-            is_private,
-            topic,
-            team_id,
-        })
+        .map(
+            |(
+                id,
+                name,
+                is_private,
+                topic,
+                team_id,
+                last_message_seq,
+                last_read_seq,
+                unread_count,
+                thread_reply_count,
+            )| ChannelJson {
+                id,
+                name,
+                is_private,
+                topic,
+                team_id,
+                last_message_seq,
+                last_read_seq,
+                unread_count,
+                thread_reply_count,
+            },
+        )
         .collect();
     Ok(Json(serde_json::json!({ "channels": channels })))
 }
@@ -359,10 +600,203 @@ pub async fn create_channel(
         is_private: body.is_private,
         topic: body.topic,
         team_id: body.team_id,
+        // Fresh channel: no history, no reads.
+        last_message_seq: 0,
+        last_read_seq: 0,
+        unread_count: 0,
+        thread_reply_count: 0,
     };
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "channel": channel })),
+    ))
+}
+
+/// POST /channels/:id/read — advance the user's read watermark for the
+/// channel (monotonic: `GREATEST` upsert, so a lower/equal seq is accepted
+/// but never moves the watermark backwards). Members only. Web clients call
+/// this when a channel is opened and on every message that arrives while it
+/// is open; the sidebar badge is last_message_seq - last_read_seq.
+#[derive(Deserialize)]
+pub struct ReadBody {
+    pub last_read_seq: i64,
+}
+
+pub async fn post_read(
+    State(state): State<AppState>,
+    Bearer(token): Bearer,
+    Path(channel_id): Path<Uuid>,
+    Json(body): Json<ReadBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = user_from_token(&state, &token)?;
+    if body.last_read_seq < 0 {
+        return Err(ApiError::bad_request("last_read_seq must be >= 0"));
+    }
+    ensure_member(&state.pool, channel_id, user_id).await?;
+    let current: i64 = sqlx::query_scalar(
+        "INSERT INTO last_read (channel_id, user_id, last_read_seq)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (channel_id, user_id)
+         DO UPDATE SET last_read_seq = GREATEST(last_read.last_read_seq, EXCLUDED.last_read_seq)
+         WHERE last_read.last_read_seq < EXCLUDED.last_read_seq
+         RETURNING last_read_seq",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .bind(body.last_read_seq)
+    .fetch_one(&state.pool)
+    .await?;
+    Ok(Json(serde_json::json!({ "last_read_seq": current })))
+}
+
+/// Reaction endpoints (C4). POST toggles (existing row -> DELETE semantics),
+/// DELETE removes explicitly. Both answer `{changed, count}` — count = users
+/// holding this emoji on the message AFTER the change — and both broadcast
+/// an EPHEMERAL `reaction` event (seq = 0, never persisted, never replayed)
+/// to channel members so pills reconcile live.
+const MAX_EMOJI_CHARS: usize = 64;
+const MAX_DISTINCT_REACTIONS: i64 = 50;
+
+#[derive(Deserialize)]
+pub struct ReactionBody {
+    pub emoji: String,
+}
+
+fn validate_emoji(emoji: &str) -> Result<(), ApiError> {
+    let n = emoji.chars().count();
+    if n == 0 || n > MAX_EMOJI_CHARS {
+        return Err(ApiError::bad_request(format!(
+            "emoji must be 1..={MAX_EMOJI_CHARS} chars"
+        )));
+    }
+    Ok(())
+}
+
+async fn apply_reaction(
+    state: &AppState,
+    user_id: Uuid,
+    message_id: &str,
+    emoji: &str,
+    remove: bool,
+) -> Result<(bool, i64), ApiError> {
+    validate_emoji(emoji)?;
+    let channel_id: Uuid = sqlx::query_scalar("SELECT channel_id FROM messages WHERE id = $1")
+        .bind(message_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or_else(|| ApiError::not_found("message not found"))?;
+    ensure_member(&state.pool, channel_id, user_id).await?;
+
+    let mut tx = state.pool.begin().await?;
+    let changed = if remove {
+        let res = sqlx::query(
+            "DELETE FROM reactions WHERE message_id = $1 AND emoji = $2 AND user_id = $3",
+        )
+        .bind(message_id)
+        .bind(emoji)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+        res.rows_affected() > 0
+    } else {
+        // POST semantics: TOGGLE. Already reacted -> delete the row.
+        let has: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM reactions
+             WHERE message_id = $1 AND emoji = $2 AND user_id = $3",
+        )
+        .bind(message_id)
+        .bind(emoji)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if has > 0 {
+            sqlx::query(
+                "DELETE FROM reactions WHERE message_id = $1 AND emoji = $2 AND user_id = $3",
+            )
+            .bind(message_id)
+            .bind(emoji)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+            true
+        } else {
+            // New distinct emoji on the message: enforce the cap (409).
+            let distinct: i64 = sqlx::query_scalar(
+                "SELECT count(DISTINCT emoji) FROM reactions WHERE message_id = $1",
+            )
+            .bind(message_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if distinct >= MAX_DISTINCT_REACTIONS {
+                let _ = tx.rollback().await;
+                return Err(ApiError::conflict(format!(
+                    "message already has {MAX_DISTINCT_REACTIONS} distinct reactions"
+                )));
+            }
+            sqlx::query("INSERT INTO reactions (message_id, emoji, user_id) VALUES ($1, $2, $3)")
+                .bind(message_id)
+                .bind(emoji)
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            true
+        }
+    };
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM reactions WHERE message_id = $1 AND emoji = $2")
+            .bind(message_id)
+            .bind(emoji)
+            .fetch_one(&mut *tx)
+            .await?;
+    tx.commit().await?;
+
+    // Ephemeral broadcast (no seq): live channel members reconcile their
+    // pills from the event body; resume replay never re-delivers it.
+    state.hub.publish_ephemeral(
+        channel_id,
+        Envelope {
+            r#type: "reaction".into(),
+            channel_id,
+            seq: 0, // ephemeral: no seq
+            ts_ms: Utc::now().timestamp_millis(),
+            body: serde_json::json!({
+                "message_id": message_id,
+                "emoji": emoji,
+                "user_id": user_id,
+                "changed": changed,
+                "count": count,
+            }),
+        },
+    );
+    Ok((changed, count))
+}
+
+/// POST /messages/:id/reactions {emoji} — toggle.
+pub async fn toggle_reaction(
+    State(state): State<AppState>,
+    Bearer(token): Bearer,
+    Path(message_id): Path<String>,
+    Json(body): Json<ReactionBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = user_from_token(&state, &token)?;
+    let (changed, count) = apply_reaction(&state, user_id, &message_id, &body.emoji, false).await?;
+    Ok(Json(
+        serde_json::json!({ "changed": changed, "count": count }),
+    ))
+}
+
+/// DELETE /messages/:id/reactions {emoji} — explicit removal (no-op
+/// `changed:false` when the user had not reacted).
+pub async fn remove_reaction(
+    State(state): State<AppState>,
+    Bearer(token): Bearer,
+    Path(message_id): Path<String>,
+    Json(body): Json<ReactionBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let user_id = user_from_token(&state, &token)?;
+    let (changed, count) = apply_reaction(&state, user_id, &message_id, &body.emoji, true).await?;
+    Ok(Json(
+        serde_json::json!({ "changed": changed, "count": count }),
     ))
 }
 
@@ -377,15 +811,27 @@ mod tests {
             channel_id: Uuid::new_v4(),
             seq: 1,
             thread_root_id: None,
+            thread_reply_count: 2,
             user_id: Uuid::new_v4(),
             body: "hi".into(),
+            reactions: vec![ReactionJson {
+                emoji: "thumbsup".into(),
+                count: 2,
+                user_ids: vec![Uuid::new_v4(), Uuid::new_v4()],
+            }],
             created_at: Utc::now(),
         };
         let v = serde_json::to_value(&m).expect("serialize");
         assert_eq!(v["seq"], 1);
         assert_eq!(v["body"], "hi");
+        assert_eq!(v["thread_reply_count"], 2);
+        assert_eq!(v["reactions"][0]["emoji"], "thumbsup");
+        assert_eq!(v["reactions"][0]["count"], 2);
         let back: MessageJson = serde_json::from_value(v).expect("deserialize");
         assert_eq!(back.id, m.id);
         assert_eq!(back.thread_root_id, None);
+        assert_eq!(back.thread_reply_count, 2);
+        assert_eq!(back.reactions.len(), 1);
+        assert_eq!(back.reactions[0].user_ids.len(), 2);
     }
 }

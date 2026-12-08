@@ -122,6 +122,17 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
                 "/channels/{id}/messages",
                 get(messages::get_messages).post(messages::post_message),
             )
+            // C4: thread replies (forward-paged, member-checked), read
+            // watermark, reactions (POST toggles, DELETE removes).
+            .route(
+                "/channels/{id}/messages/{thread_id}/replies",
+                get(messages::get_thread_replies),
+            )
+            .route("/channels/{id}/read", post(messages::post_read))
+            .route(
+                "/messages/{id}/reactions",
+                post(messages::toggle_reaction).delete(messages::remove_reaction),
+            )
             .route("/ws", get(ws::ws_upgrade))
             .with_state(state),
         web_dist,

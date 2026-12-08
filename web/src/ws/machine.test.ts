@@ -103,3 +103,62 @@ describe("gap recovery", () => {
     expect(action).toEqual({ kind: "refetch", channelId: "a" });
   });
 });
+
+describe("C4 ephemeral events (typing/presence/reaction)", () => {
+  // Contract: ephemeral frames carry seq = 0, are never replayed, and must
+  // never advance last_seq or disturb the resume/backoff machinery.
+  const kinds = ["typing", "presence", "reaction"] as const;
+
+  it.each(kinds)(
+    "%s in open phase is a state-preserving no-op",
+    (kind) => {
+      const s = openWith(["a", 0]);
+      const { state, action } = transition(s, { type: "ephemeral", channelId: "a", kind });
+      expect(state).toBe(s); // identical reference: nothing touched
+      expect(action).toEqual({ kind: "none" });
+    },
+  );
+
+  it.each(kinds)(
+    "%s mid-resume leaves the waiting list untouched",
+    (kind) => {
+      const s = openWith(["a", 5], ["b", 9]);
+      const { state, action } = transition(s, { type: "ephemeral", channelId: "b", kind });
+      expect(state).toEqual({ phase: "resuming", attempt: 0, waiting: ["a", "b"] });
+      expect(action).toEqual({ kind: "none" });
+    },
+  );
+
+  it.each(kinds)("%s in connecting phase is a no-op", (kind) => {
+    const s = initialState();
+    const { state, action } = transition(s, { type: "ephemeral", channelId: "a", kind });
+    expect(state).toBe(s);
+    expect(action).toEqual({ kind: "none" });
+  });
+
+  it.each(kinds)(
+    "%s in closed phase does not reschedule or count a reconnect",
+    (kind) => {
+      const s = transition(initialState(), { type: "close" }).state; // attempt 1
+      const { state, action } = transition(s, { type: "ephemeral", channelId: "a", kind });
+      expect(state).toBe(s);
+      expect(action).toEqual({ kind: "none" });
+    },
+  );
+
+  it("ephemeral interleaving never breaks the resume completion path", () => {
+    let s = openWith(["a", 5], ["b", 7]);
+    // A burst of ephemerals between the two replay_dones...
+    for (const kind of kinds) {
+      let t = transition(s, { type: "ephemeral", channelId: "a", kind }).state;
+      t = transition(t, { type: "ephemeral", channelId: "b", kind }).state;
+      s = t;
+    }
+    // ...still completes exactly when the last replay_done lands.
+    const mid = transition(s, { type: "replay_done", channelId: "a" });
+    expect(mid.state).toEqual({ phase: "resuming", attempt: 0, waiting: ["b"] });
+    const done = transition(mid.state, { type: "replay_done", channelId: "b" });
+    expect(done.state).toEqual({ phase: "open", attempt: 0 });
+    expect(done.action).toEqual({ kind: "none" });
+  });
+});

@@ -33,7 +33,13 @@ export type Event =
   | { type: "replay_done"; channelId: string }
   | { type: "gap"; channelId: string }
   | { type: "error" }
-  | { type: "close" };
+  | { type: "close" }
+  // C4: ephemeral frames (typing/presence/reaction). They carry seq = 0,
+  // are never replayed, and MUST NOT disturb the seq machinery — no state
+  // change, no action, in every phase. A client's last-seen cursors are
+  // advanced ONLY by seq-bearing frames (message/replay), which this
+  // machine handles via the join/resume path above.
+  | { type: "ephemeral"; channelId: string; kind: "typing" | "presence" | "reaction" };
 
 export type ClientFrame =
   | { type: "join"; channel_id: string }
@@ -69,6 +75,13 @@ export function initialState(): State {
 }
 
 export function transition(state: State, event: Event): TransitionResult {
+  // C4 ephemeral frames are pure no-ops for the connection state machine:
+  // they do not consume seq, they never appear in replay, and they must
+  // not advance cursors or alter the resume/backoff bookkeeping. Handled
+  // once, for every phase, instead of scattered across the switch below.
+  if (event.type === "ephemeral") {
+    return { state, action: { kind: "none" } };
+  }
   // A successful open always resets the backoff ladder and (re)sends
   // resume/join for every open channel the client reported. Channels with
   // history get one batched `resume`; fresh channels get `join` (the server

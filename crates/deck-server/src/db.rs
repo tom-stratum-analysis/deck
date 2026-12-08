@@ -8,6 +8,8 @@
 //! console / C7 SSO provisioning); keep the surface warning-free until then.
 #![allow(dead_code)]
 
+use std::time::Duration;
+
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{migrate::MigrateError, PgPool};
 use uuid::Uuid;
@@ -15,10 +17,19 @@ use uuid::Uuid;
 /// Default pool size: one Postgres, stateless app tier.
 const MAX_CONNECTIONS: u32 = 10;
 
+/// Connection timeout: an unreachable Postgres must fail the boot fast with
+/// a clear error instead of sitting silent on the default 30 s acquire
+/// timeout. sqlx 0.9's pool options expose no raw TCP connect timeout, so
+/// `acquire_timeout` is the knob: it bounds how long the pool waits for a
+/// connection — which includes ESTABLISHING a new one — so a dead DB
+/// surfaces as `PoolTimedOut` after this window.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Connect to Postgres at `url` and open the pool.
 pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
     PgPoolOptions::new()
         .max_connections(MAX_CONNECTIONS)
+        .acquire_timeout(CONNECT_TIMEOUT)
         .connect(url)
         .await
 }

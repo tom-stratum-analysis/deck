@@ -2,12 +2,16 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { Virtuoso } from "react-virtuoso";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
-import type { Channel, Message, WsFrame } from "../types";
+import type { Channel, Message, ReactionEventBody, WsFrame } from "../types";
 import type { ChannelHandler } from "./Shell";
 import { Composer } from "./Composer";
 import { MessageRow } from "./MessageRow";
+import { ThreadPane } from "./ThreadPane";
 
 const PAGE_SIZE = 100;
+const THREAD_PAGE_LIMIT = 100;
+/** Bounded forward-pagination loop when opening a long thread. */
+const THREAD_MAX_PAGES = 5;
 // i64 max: "everything older than infinity" — the latest page via `before`.
 const SEQ_MAX = 9223372036854775807;
 
@@ -33,6 +37,44 @@ function upsert(list: Message[], msg: Message): Message[] {
 }
 
 /**
+ * C4: apply a reaction event to one message's grouped reactions.
+ * `changed` = the event's user now HAS the reaction (added) vs not
+ * (removed); `count` is the server-authoritative total. Idempotent, so an
+ * optimistic local move and the WS echo of the same change converge.
+ */
+function applyReaction(m: Message, ev: ReactionEventBody): Message {
+  const list = (m.reactions ?? []).slice();
+  const entry = list.find((r) => r.emoji === ev.emoji);
+  const userIds = entry
+    ? ev.changed
+      ? entry.user_ids.includes(ev.user_id)
+        ? entry.user_ids
+        : [...entry.user_ids, ev.user_id]
+      : entry.user_ids.filter((u) => u !== ev.user_id)
+    : ev.changed
+      ? [ev.user_id]
+      : [];
+  if (ev.changed || (entry && ev.count > 0)) {
+    if (entry) {
+      list[list.indexOf(entry)] = { emoji: ev.emoji, count: ev.count, user_ids: userIds };
+    } else {
+      list.push({ emoji: ev.emoji, count: ev.count, user_ids: userIds });
+    }
+  } else if (entry) {
+    list.splice(list.indexOf(entry), 1);
+  }
+  return { ...m, reactions: list };
+}
+
+/** C4: open thread pane state (one thread open at a time). */
+interface ThreadState {
+  rootId: string;
+  replies: Message[];
+  loading: boolean;
+  error: string | null;
+}
+
+/**
  * The message pane for one channel: REST-paged history (Virtuoso), live WS
  * frames, optimistic sends, and WS-gap recovery. Remounted per channel
  * (keyed in Shell) so state never leaks across channels.
@@ -43,6 +85,8 @@ export function ChannelView({
   subscribe,
   updateCursor,
   registerHandler,
+  typingUsers,
+  sendTyping,
 }: {
   channel: Channel;
   /** user_id -> display_name (session-level directory). */
@@ -52,6 +96,10 @@ export function ChannelView({
   /** Advance the resume cursor (no socket traffic). */
   updateCursor: (channelId: string, lastSeq: number) => void;
   registerHandler: (channelId: string, handler: ChannelHandler) => () => void;
+  /** C4: users typing right now (names, self excluded). */
+  typingUsers: string[];
+  /** C4: announce this user's typing state to the channel. */
+  sendTyping: (channelId: string, on: boolean) => void;
 }) {
   const { api, user } = useAuth();
   const [messages, setMessages] = useState<Message[]>([]);
@@ -62,8 +110,14 @@ export function ChannelView({
   const [atBottom, setAtBottom] = useState(true);
   const [failed, setFailed] = useState<ReadonlySet<string>>(new Set());
   const [reloadNonce, setReloadNonce] = useState(0);
+  // C4: the open thread pane (null = closed); replies are live-merged here.
+  const [thread, setThread] = useState<ThreadState | null>(null);
   const oldestRef = useRef(0);
   const olderGuard = useRef(false);
+  /** C4: per-root reply count last seen (drives the unread-in-thread dot). */
+  const threadSeenRef = useRef<Map<string, number>>(new Map());
+  /** C4: the root currently being fetched (guards against stale page sets). */
+  const threadOpenRef = useRef<string | null>(null);
 
   // Initial load: newest page. `before` is exclusive, so SEQ_MAX means
   // "everything" — the server returns the latest PAGE_SIZE oldest-first.
@@ -108,8 +162,25 @@ export function ChannelView({
       onMessage: (env: WsFrame) => {
         const msg = env.body as Message | undefined;
         if (!msg || msg.channel_id !== channel.id) return;
-        setMessages((list) => upsert(list, msg));
+        // Ephemeral frames never carry a message body, so seq here is the
+        // real channel seq (seq path); update the resume cursor first.
         updateCursor(channel.id, msg.seq);
+        if (msg.thread_root_id !== null) {
+          // C4: a thread reply — the server's main list EXCLUDES these, so
+          // never append to `messages`. Bump the root's chip count and feed
+          // the open thread pane (if it's open on this root).
+          const rootId = msg.thread_root_id;
+          setMessages((list) =>
+            list.map((m) =>
+              m.id === rootId ? { ...m, thread_reply_count: m.thread_reply_count + 1 } : m,
+            ),
+          );
+          setThread((t) =>
+            t && t.rootId === rootId ? { ...t, replies: upsert(t.replies, msg) } : t,
+          );
+          return;
+        }
+        setMessages((list) => upsert(list, msg));
       },
       onGap: (lastSeq: number) => {
         // The ring can't cover the hole: REST-resume after lastSeq. One
@@ -131,6 +202,18 @@ export function ChannelView({
             // gap will retry
           }
         })();
+      },
+      // C4: ephemeral reaction event — reconcile the pills locally (both
+      // the main list and the open thread pane). No seq involvement.
+      onReaction: (env: WsFrame) => {
+        const ev = env.body as ReactionEventBody | undefined;
+        if (!ev?.message_id) return;
+        setMessages((list) => list.map((m) => (m.id === ev.message_id ? applyReaction(m, ev) : m)));
+        setThread((t) =>
+          t && t.replies.some((r) => r.id === ev.message_id)
+            ? { ...t, replies: t.replies.map((r) => (r.id === ev.message_id ? applyReaction(r, ev) : r)) }
+            : t,
+        );
       },
     });
     return unregister;
@@ -176,6 +259,8 @@ export function ChannelView({
         user_id: user.id,
         body,
         created_at: new Date().toISOString(),
+        thread_reply_count: 0,
+        reactions: [],
       };
       setMessages((list) => [...list, optimistic]);
       try {
@@ -193,6 +278,115 @@ export function ChannelView({
       }
     },
     [api, channel.id, user, updateCursor],
+  );
+
+  // C4: open the thread pane on a root. Forward-pages until caught up
+  // (bounded), so a long thread lands on its newest replies.
+  const openThread = useCallback(
+    async (root: Message) => {
+      const rootId = root.id;
+      threadSeenRef.current.set(rootId, root.thread_reply_count);
+      threadOpenRef.current = rootId;
+      setThread({ rootId, replies: [], loading: true, error: null });
+      try {
+        const replies: Message[] = [];
+        let since: number | undefined;
+        for (let page = 0; page < THREAD_MAX_PAGES; page += 1) {
+          const cursor =
+            since === undefined ? { limit: THREAD_PAGE_LIMIT } : { since, limit: THREAD_PAGE_LIMIT };
+          const p = await api.threadReplies(channel.id, rootId, cursor);
+          replies.push(...p.messages);
+          if (p.next_since === null) break;
+          since = p.next_since;
+        }
+        if (threadOpenRef.current !== rootId) return; // pane moved on
+        setThread({ rootId, replies, loading: false, error: null });
+      } catch (e) {
+        if (threadOpenRef.current !== rootId) return;
+        setThread({
+          rootId,
+          replies: [],
+          loading: false,
+          error: e instanceof ApiError ? e.message : "Could not load thread replies.",
+        });
+      }
+    },
+    [api, channel.id],
+  );
+
+  const closeThread = useCallback(() => {
+    threadOpenRef.current = null;
+    setThread(null);
+  }, []);
+
+  // C4: reply inside the open thread — same optimistic send path as the
+  // channel, just with a thread_root_id on the POST.
+  const sendReply = useCallback(
+    async (raw: string) => {
+      const body = raw.trim();
+      const root = thread;
+      if (!body || !user || !root || root.loading) return;
+      const temp = tempId();
+      const optimistic: Message = {
+        id: temp,
+        channel_id: channel.id,
+        seq: -1,
+        thread_root_id: root.rootId,
+        user_id: user.id,
+        body,
+        created_at: new Date().toISOString(),
+        thread_reply_count: 0,
+        reactions: [],
+      };
+      setThread((t) => (t && t.rootId === root.rootId ? { ...t, replies: [...t.replies, optimistic] } : t));
+      try {
+        const real = await api.postMessage(channel.id, body, root.rootId);
+        setThread((t) =>
+          t && t.rootId === root.rootId
+            ? { ...t, replies: t.replies.map((m) => (m.id === temp ? real : m)) }
+            : t,
+        );
+      } catch {
+        // failed temp row stays in the pane (marked via the failed set)
+        setFailed((s) => new Set(s).add(temp));
+      }
+    },
+    [api, channel.id, thread, user],
+  );
+
+  // C4: optimistic reaction toggle. The server echoes the change as a WS
+  // reaction event (idempotent reconcile via applyReaction); on failure
+  // (e.g. the 50-distinct-emoji 409) we undo the optimistic move.
+  const toggleReaction = useCallback(
+    (m: Message, emoji: string) => {
+      const me = user?.id;
+      if (!me || m.seq < 0) return; // temp rows can't be reacted on yet
+      const entry = (m.reactions ?? []).find((r) => r.emoji === emoji);
+      const already = entry?.user_ids.includes(me) ?? false;
+      const ev: ReactionEventBody = {
+        message_id: m.id,
+        emoji,
+        user_id: me,
+        changed: !already,
+        count: already ? Math.max(0, (entry?.count ?? 1) - 1) : (entry?.count ?? 0) + 1,
+      };
+      setMessages((list) => list.map((x) => (x.id === m.id ? applyReaction(x, ev) : x)));
+      setThread((t) =>
+        t
+          ? { ...t, replies: t.replies.map((x) => (x.id === m.id ? applyReaction(x, ev) : x)) }
+          : t,
+      );
+      void api.toggleReaction(m.id, emoji).catch(() => {
+        const undo: ReactionEventBody = { ...ev, changed: !ev.changed, count: ev.count + (ev.changed ? 1 : -1) };
+        setMessages((list) => list.map((x) => (x.id === m.id ? applyReaction(x, undo) : x)));
+        setThread((t) =>
+          t
+            ? { ...t, replies: t.replies.map((x) => (x.id === m.id ? applyReaction(x, undo) : x)) }
+            : t,
+        );
+      });
+    },
+    [api, user],
   );
 
   if (loading) {
@@ -218,39 +412,73 @@ export function ChannelView({
     );
   }
 
+  const activeChannelRoot = thread
+    ? messages.find((m) => m.id === thread.rootId) ?? null
+    : null;
+
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex min-h-0 flex-1 flex-col">
-        {loadingOlder && (
-          <div className="shrink-0 px-4 pt-3 text-xs text-ink-700">Loading older messages…</div>
-        )}
-        <div className="min-h-0 flex-1">
-          <Virtuoso
-            style={{ height: "100%" }}
-            data={messages}
-            computeItemKey={(_, m) => m.id}
-            itemContent={(_, m) => (
-              <MessageRow
-                message={m}
-                authorName={names.get(m.user_id) ?? "Unknown"}
-                isMine={user?.id === m.user_id}
-                failed={failed.has(m.id)}
-              />
-            )}
-            initialTopMostItemIndex={Math.max(0, messages.length - 1)}
-            atBottomStateChange={setAtBottom}
-            atBottomThreshold={8}
-            followOutput={atBottom ? "auto" : false}
-            startReached={hasMore ? () => void loadOlder() : undefined}
-            increaseViewportBy={{ top: 300, bottom: 300 }}
-          />
+    <div className="flex min-h-0 flex-1">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+        <div className="flex min-h-0 flex-1 flex-col">
+          {loadingOlder && (
+            <div className="shrink-0 px-4 pt-3 text-xs text-ink-700">Loading older messages…</div>
+          )}
+          <div className="min-h-0 flex-1">
+            <Virtuoso
+              style={{ height: "100%" }}
+              data={messages}
+              computeItemKey={(_, m) => m.id}
+              itemContent={(_, m) => (
+                <MessageRow
+                  message={m}
+                  authorName={names.get(m.user_id) ?? "Unknown"}
+                  isMine={user?.id === m.user_id}
+                  failed={failed.has(m.id)}
+                  meId={user?.id ?? null}
+                  onOpenThread={(root) => void openThread(root)}
+                  onToggleReaction={toggleReaction}
+                  threadUnread={
+                    m.thread_reply_count > 0 &&
+                    (threadSeenRef.current.get(m.id) ?? m.thread_reply_count) < m.thread_reply_count
+                  }
+                />
+              )}
+              initialTopMostItemIndex={Math.max(0, messages.length - 1)}
+              atBottomStateChange={setAtBottom}
+              atBottomThreshold={8}
+              followOutput={atBottom ? "auto" : false}
+              startReached={hasMore ? () => void loadOlder() : undefined}
+              increaseViewportBy={{ top: 300, bottom: 300 }}
+            />
+          </div>
         </div>
+        {typingUsers.length > 0 && (
+          <div className="shrink-0 px-4 pb-1 text-[11px] text-ink-700 italic">
+            {typingUsers.slice(0, 3).join(", ")}
+            {typingUsers.length > 3 ? ", …" : ""} {typingUsers.length > 1 ? "are" : "is"} typing…
+          </div>
+        )}
+        <Composer
+          onSend={(b) => void send(b)}
+          disabled={!user}
+          placeholder={`Message #${channel.name}`}
+          onTyping={(on) => sendTyping(channel.id, on)}
+        />
       </div>
-      <Composer
-        onSend={(b) => void send(b)}
-        disabled={!user}
-        placeholder={`Message #${channel.name}`}
-      />
+      {thread && activeChannelRoot && (
+        <ThreadPane
+          channel={channel}
+          root={activeChannelRoot}
+          replies={thread.replies}
+          loading={thread.loading}
+          error={thread.error}
+          names={names}
+          failed={failed}
+          onClose={closeThread}
+          onSendReply={(b) => void sendReply(b)}
+          onToggleReaction={toggleReaction}
+        />
+      )}
     </div>
   );
 }

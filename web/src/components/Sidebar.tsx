@@ -15,11 +15,14 @@ export function Sidebar({
   loading,
   activeId,
   onSelect,
+  unread,
 }: {
   channels: Channel[];
   loading: boolean;
   activeId: string | null;
   onSelect: (id: string) => void;
+  /** C4: per-channel unread counts (channel id -> n); 0/absent = clean. */
+  unread?: ReadonlyMap<string, number>;
 }) {
   const { user, logout } = useAuth();
 
@@ -40,6 +43,9 @@ export function Sidebar({
         )}
         {sortChannels(channels).map((c) => {
           const active = c.id === activeId;
+          // C4: unread badge = min(count, 99)+"+"; the open channel's badge
+          // clears within one mark-read flush (~300 ms).
+          const n = unread?.get(c.id) ?? 0;
           return (
             <button
               key={c.id}
@@ -48,7 +54,9 @@ export function Sidebar({
               className={`group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors ${
                 active
                   ? "bg-shell-700/70 text-ink-100"
-                  : "text-ink-500 hover:bg-shell-750 hover:text-ink-300"
+                  : n > 0
+                    ? "font-semibold text-ink-300 hover:bg-shell-750 hover:text-ink-100"
+                    : "text-ink-500 hover:bg-shell-750 hover:text-ink-300"
               }`}
             >
               <span
@@ -60,6 +68,11 @@ export function Sidebar({
               {c.team_id === null && (
                 <span className="shrink-0 rounded-sm border border-shell-600/50 px-1 py-px text-[9px] tracking-wider text-ink-700 uppercase">
                   company
+                </span>
+              )}
+              {n > 0 && (
+                <span className="ml-1 shrink-0 rounded-full bg-brand-500/80 px-1.5 py-px text-[10px] font-bold leading-4 text-shell-950 tabular-nums">
+                  {Math.min(n, 99) === 99 && n > 99 ? "99+" : String(Math.min(n, 99))}
                 </span>
               )}
             </button>

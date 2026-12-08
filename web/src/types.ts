@@ -18,24 +18,76 @@ export interface Channel {
   topic: string | null;
   /** null = company-wide channel (e.g. 'general'). */
   team_id: string | null;
+  /** C4: newest message seq (0 if empty). Unread = last_message_seq - last_read_seq. */
+  last_message_seq: number;
+  /** C4: this user's read watermark (0 = never read). */
+  last_read_seq: number;
+  /** C4: server-computed unread count (capped at 100). */
+  unread_count: number;
+  /** C4: thread replies among the unread (badge hint). */
+  thread_reply_count: number;
 }
 
 export interface Message {
   id: string;
   channel_id: string;
   seq: number;
-  /** C4: thread anchor — no thread UI yet. */
+  /** C4: thread anchor (replies point at their root; roots are null). */
   thread_root_id: string | null;
   user_id: string;
   body: string;
   /** RFC3339. */
   created_at: string;
+  /** C4: replies in this message's thread (0 on reply rows). */
+  thread_reply_count: number;
+  /** C4: reactions grouped by emoji. */
+  reactions: Reaction[];
+}
+
+/** C4: one reaction on a message (who reacted travels with it). */
+export interface Reaction {
+  emoji: string;
+  count: number;
+  user_ids: string[];
+}
+
+/** C4: REST answer to a reaction toggle/delete. */
+export interface ReactionResult {
+  changed: boolean;
+  count: number;
 }
 
 export interface MessagePage {
   messages: Message[];
   /** Opaque cursor: pass back as `before` to page older. null = no more. */
   next_before: number | null;
+}
+
+/** C4: thread replies (oldest first, forward-paged by `since`). Root excluded. */
+export interface ThreadPage {
+  messages: Message[];
+  /** Pass back as `since` to page newer. null = caught up. */
+  next_since: number | null;
+}
+
+/** C4: ephemeral WS bodies (seq-less: never replayed, never persisted). */
+export interface TypingBody {
+  user_id: string;
+  on: boolean;
+}
+
+export interface PresenceBody {
+  user_id: string;
+  online: boolean;
+  online_count: number;
+}
+
+export interface ReactionEventBody {
+  message_id: string;
+  emoji: string;
+  user_id: string;
+  changed: boolean;
+  count: number;
 }
 
 export interface TokenPair {
@@ -53,10 +105,13 @@ export interface TokenPair {
 export interface WsFrame {
   type: string;
   channel_id?: string;
+  /** Only meaningful for the seq path (message/replay); ephemerals carry 0. */
   seq?: number;
   ts_ms?: number;
   /** gap frames: last seq the client reported, for REST refetch. */
   last_seq?: number;
+  /** join_ok frames: user ids currently online in the channel. */
+  online?: string[];
   /** message/replay frames: the message itself. */
   body?: unknown;
   /** error frames. */

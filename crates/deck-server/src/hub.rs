@@ -1,10 +1,16 @@
 //! Single-node in-memory fan-out hub: per-channel broadcast + seq ring
-//! buffer.
+//! buffer + per-channel presence (distinct connected users).
 //!
 //! Deliberate simplification (PLAN §3): single node, at-most-once delivery —
 //! the Postgres commit + per-channel seq is the truth. Multi-node later =
 //! stateless WS nodes + Redis/NATS pub/sub; the ring buffer stays local (a
 //! replay convenience for in-flight reconnects).
+//!
+//! Ephemeral events (typing / presence / reaction) are a separate lane from
+//! the seq path: they carry `seq = 0`, are broadcast to live subscribers
+//! only, and are NEVER appended to the ring — resuming clients must never
+//! be re-delivered a "someone is typing" event, and the ring's contiguous
+//! seq-range invariant would break if seq-0 envelopes were interleaved.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -16,6 +22,10 @@ use uuid::Uuid;
 pub const RING_CAPACITY: usize = 1000;
 
 /// A realtime envelope: `{type, channel_id, seq, ts_ms, body}`.
+///
+/// `seq` is the durable per-channel sequence for seq-bearing events
+/// (`message`); ephemeral events (`typing`, `presence`, `reaction`) always
+/// carry `seq = 0` and never touch the ring (see `Hub::publish_ephemeral`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Envelope {
     pub r#type: String,
@@ -82,6 +92,10 @@ impl RingBuffer {
 struct ChannelHub {
     tx: tokio::sync::broadcast::Sender<Envelope>,
     ring: RingBuffer,
+    /// Presence: user_id -> number of live connections on this channel.
+    /// A user is "online" in the channel while this entry is non-zero;
+    /// transitions (0<->N) drive the ephemeral presence broadcasts.
+    online: HashMap<Uuid, u32>,
 }
 
 fn fresh_channel() -> ChannelHub {
@@ -92,6 +106,7 @@ fn fresh_channel() -> ChannelHub {
     ChannelHub {
         tx,
         ring: RingBuffer::new(),
+        online: HashMap::new(),
     }
 }
 
@@ -116,6 +131,69 @@ impl Hub {
         let ch = g.entry(channel_id).or_insert_with(fresh_channel);
         ch.ring.append(env.clone());
         let _ = ch.tx.send(env);
+    }
+
+    /// Broadcast an EPHEMERAL envelope (typing / presence / reaction) to the
+    /// channel's live subscribers WITHOUT touching the ring. Ephemerals
+    /// carry `seq = 0` by convention; appending them to the ring would both
+    /// re-deliver stale state on resume and break the contiguous seq-range
+    /// invariant `replay_after` relies on.
+    pub fn publish_ephemeral(&self, channel_id: Uuid, env: Envelope) {
+        let mut g = self.lock();
+        let ch = g.entry(channel_id).or_insert_with(fresh_channel);
+        let _ = ch.tx.send(env);
+    }
+
+    /// Record that `user_id` gained a live connection on `channel_id`.
+    /// Returns `true` on the offline -> online transition (first
+    /// connection), so callers broadcast a presence event exactly then.
+    pub fn user_joined(&self, channel_id: Uuid, user_id: Uuid) -> bool {
+        let mut g = self.lock();
+        let ch = g.entry(channel_id).or_insert_with(fresh_channel);
+        let slot = ch.online.entry(user_id).or_insert(0);
+        let first = *slot == 0;
+        *slot += 1;
+        first
+    }
+
+    /// Record that one connection of `user_id` on `channel_id` went away.
+    /// Returns `true` on the online -> offline transition (last
+    /// connection); unknown user/channel is a no-op (false).
+    pub fn user_left(&self, channel_id: Uuid, user_id: Uuid) -> bool {
+        let mut g = self.lock();
+        let Some(ch) = g.get_mut(&channel_id) else {
+            return false;
+        };
+        let Some(slot) = ch.online.get_mut(&user_id) else {
+            return false;
+        };
+        *slot = slot.saturating_sub(1);
+        if *slot == 0 {
+            ch.online.remove(&user_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Distinct users currently connected on `channel_id` (presence dot
+    /// count; never persisted).
+    pub fn online_count(&self, channel_id: Uuid) -> usize {
+        let g = self.lock();
+        g.get(&channel_id).map(|ch| ch.online.len()).unwrap_or(0)
+    }
+
+    /// Roster of distinct users currently connected on `channel_id`.
+    /// Served in `join_ok` so a freshly joined client can render the
+    /// presence avatars immediately (transition events only carry deltas).
+    pub fn online_users(&self, channel_id: Uuid) -> Vec<Uuid> {
+        let g = self.lock();
+        let mut users: Vec<Uuid> = g
+            .get(&channel_id)
+            .map(|ch| ch.online.keys().copied().collect())
+            .unwrap_or_default();
+        users.sort();
+        users
     }
 
     /// Subscribe to a channel's live envelopes (created on demand).
@@ -231,5 +309,68 @@ mod tests {
         assert_eq!(v["ts_ms"], 3);
         let back: Envelope = serde_json::from_value(v).expect("deserialize");
         assert_eq!(back, e);
+    }
+
+    #[tokio::test]
+    async fn ephemeral_broadcast_reaches_subscribers_but_never_the_ring() {
+        let hub = Hub::new();
+        let ch = Uuid::new_v4();
+        let mut rx = hub.subscribe(ch);
+        hub.publish(ch, env(ch, 1));
+        let typing = Envelope {
+            r#type: "typing".into(),
+            channel_id: ch,
+            seq: 0, // ephemerals carry no seq
+            ts_ms: 0,
+            body: serde_json::json!({ "on": true }),
+        };
+        hub.publish_ephemeral(ch, typing.clone());
+        hub.publish(ch, env(ch, 2));
+        // The subscriber sees the ephemeral interleaved on the wire...
+        assert_eq!(rx.recv().await.unwrap().seq, 1);
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            typing,
+            "ephemeral is broadcast to live subscribers"
+        );
+        assert_eq!(rx.recv().await.unwrap().seq, 2);
+        // ...but the ring only ever holds seq-bearing events: resume replay
+        // stays contiguous and never re-delivers typing/presence/reaction.
+        let replay = hub.replay(ch, 0).expect("covered");
+        assert_eq!(
+            replay.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![1, 2],
+            "ephemerals are absent from the ring"
+        );
+    }
+
+    #[test]
+    fn presence_counts_distinct_users_per_connection() {
+        let hub = Hub::new();
+        let ch = Uuid::new_v4();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+
+        assert!(hub.user_joined(ch, alice), "first connection goes online");
+        assert!(
+            !hub.user_joined(ch, alice),
+            "second connection: already online"
+        );
+        assert!(hub.user_joined(ch, bob));
+        assert_eq!(hub.online_count(ch), 2);
+
+        // One of alice's connections drops: still online.
+        assert!(!hub.user_left(ch, alice));
+        assert_eq!(hub.online_count(ch), 2);
+        // Last connection drops: offline transition.
+        assert!(hub.user_left(ch, alice), "last connection goes offline");
+        assert_eq!(hub.online_count(ch), 1);
+        // Leaving twice / leaving a stranger is a no-op (saturating).
+        assert!(!hub.user_left(ch, alice));
+        assert!(!hub.user_left(ch, Uuid::new_v4()));
+        assert!(
+            !hub.user_left(Uuid::new_v4(), bob),
+            "unknown channel: no-op"
+        );
     }
 }
