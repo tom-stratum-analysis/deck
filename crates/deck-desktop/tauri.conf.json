@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Deck",
+  "version": "0.1.0",
+  "identifier": "com.deck.desktop",
+  "build": {
+    "beforeDevCommand": "npm --prefix ../web run dev",
+    "devUrl": "http://localhost:5173",
+    "frontendDist": "http://localhost:8080"
+  },
+  "app": {
+    "security": {
+      "csp": null,
+      "assetProtocol": {
+        "enable": true,
+        "scope": []
+      }
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon-512.png"]
+  },
+  "plugins": {
+    "updater": {
+      "endpoint": "https://updates.example.com/desktop/latest.json",
+      "pubkey": "CHANGE_ME: tauri signer generate public key"
+    },
+    "nsis": {
+      "installMode": "perUser",
+      "oneClick": false,
+      "displayLanguageSelector": false
+    }
+  }
+}

@@ -11,6 +11,7 @@ import type {
   WsFrame,
 } from "../types";
 import { DeckSocket, type WsPhase } from "../ws/client";
+import { emitUnread } from "../desktop-bridge";
 import { AdminConsole } from "./AdminConsole";
 import { ChannelView } from "./ChannelView";
 import { NotificationBell } from "./NotificationBell";
@@ -530,6 +531,14 @@ export function Shell() {
     const n = Math.max(0, meta.last - meta.read);
     if (n > 0) unreadCounts.set(cid, n);
   }
+
+  // C10b: desktop tray badge — emit the total unread whenever it changes.
+  // One cheap event per change; no throttling needed. No-op in plain
+  // browsers (the bridge guards on Tauri internals).
+  const totalUnread = Array.from(unreadCounts.values()).reduce((sum, n) => sum + n, 0);
+  useEffect(() => {
+    void emitUnread(totalUnread);
+  }, [totalUnread]);
 
   // C4: presence roster + typing names for the open channel.
   const presenceUsers = activeId

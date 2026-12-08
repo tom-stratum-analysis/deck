@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for the Deck main window. The web bundle only needs core event emit (the unread count -> tray badge); all plugin work (global shortcut, updater, dialog) is driven from Rust and needs no capability.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

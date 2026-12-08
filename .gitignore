@@ -7,6 +7,11 @@
 web/node_modules/
 web/dist/
 
+# C10b: Tauri desktop — signing key (generated on the build machine; only the
+# PUBLIC key is ever committed, into tauri.conf.json) and tauri-build output.
+crates/deck-desktop/*.key
+crates/deck-desktop/gen/
+
 # Logs
 *.log
 

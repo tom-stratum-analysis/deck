@@ -47,3 +47,31 @@ jobs:
 
       - name: Demo-rule scan
         run: bash scripts/scan.sh
+
+  # C10b: Tauri 2 desktop shell. Separate job on windows-latest because the
+  # desktop crate only builds on Windows with the MSVC toolchain (wry/tao/
+  # webview2-com). `cargo check` compiles the full dependency graph without
+  # linking or bundling, so the full Windows SDK/WebView2 SDK is not needed.
+  # We deliberately do NOT run `tauri build` here: NSIS bundling + updater
+  # signing are release-machine steps (README "Desktop (Tauri)"). This is a
+  # plain job (no continue-on-error): a broken desktop crate fails CI loudly.
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Format check
+        run: cargo fmt --all --check
+
+      - name: Clippy (desktop crate)
+        run: cargo clippy -p deck-desktop --all-targets -- -D warnings
+
+      - name: Check (desktop crate)
+        run: cargo check -p deck-desktop
+
+      - name: Desktop unit tests
+        run: cargo test -p deck-desktop

@@ -74,6 +74,50 @@ Deck ships as an installable Progressive Web App (PWA) with Web Push notificatio
 - Manifest icons are hand-written SVG (`web/public/icons/icon.svg`): Chromium accepts SVG manifest icons; a raster fallback (PNG 192/512) can be generated later if another platform needs it.
 - End-to-end delivery to a real push service is not exercised in CI (no push service in the test environment); the payload builder and error classifier are unit-tested, and the subscription lifecycle (upsert/rotate/delete, per-user isolation, disabled-mode 503s) is covered by gated integration tests.
 
+## Desktop (Tauri)
+
+`crates/deck-desktop` (C10b) is a Windows-first desktop shell built with Tauri 2. It is a **pure shell**: a webview pointed at the Deck server URL — the same HTTP/WS surface a browser uses — plus a tray icon with an unread badge, a global hotkey, an NSIS installer, and signed internal auto-update scaffolding. It is a separate release unit from `deck-server` (no code sharing, no path dependency).
+
+**What the shell does.**
+
+- Loads `http://localhost:8080` by default (the committed config only ever carries the localhost default, per the public-repo rules). The real server address is a runtime value: the `DECK_SERVER_URL` env var or a `--url <value>` CLI argument (argument wins over env). The main window is created at startup in `src/main.rs` (not in `tauri.conf.json`) so the URL can be resolved at runtime — Tauri 2.13 has no API to re-point an existing webview. In dev it loads the Vite dev server; in release it loads the resolved URL (an unparseable override falls back to the localhost default instead of failing to start). File previews load over the server's normal `/files` HTTP endpoint; the Tauri asset protocol is enabled with an **empty scope** in `tauri.conf.json` (so no local file is ever served), which `tauri-build` requires whenever the `protocol-asset` Cargo feature is on — the scope can be widened later if the asset protocol is ever actually used.
+- Tray icon: left-click toggles the window; the menu offers *Open Deck*, *Check for updates*, and *Quit*. Closing the window hides it (tray-resident); only *Quit* exits the process.
+- Unread badge: the web bundle emits a `deck:unread` event with the total unread across channels whenever it changes (`web/src/desktop-bridge.ts`, hooked in `Shell.tsx`); the tray shows `{n} unread` — as the tray title on Windows, tooltip fallback elsewhere. At 0 it shows nothing.
+- Global hotkey: `Ctrl+Shift+D` on Windows (`Cmd+Shift+D` on macOS) toggles show/hide+focus. Change it by editing `GLOBAL_HOTKEY` in `crates/deck-desktop/src/main.rs`.
+- Auto-update: Tauri's signed updater (release flow below). Checking is manual (tray menu) or, with `DECK_DESKTOP_CHECK_UPDATES=1`, once at startup in the background — default off, because the internal feed may be down and startup must never block or fail on it. An update is installed only after you confirm in a dialog; there is no silent auto-install.
+
+**Prerequisites (build machine).** Windows 10/11 with the Rust MSVC toolchain and the Windows SDK (Tauri's standard Windows setup). End users need nothing extra: the WebView2 runtime is preinstalled on Windows 10/11. NSIS itself is not required — the Tauri CLI downloads the bundling toolchains it needs for `tauri build`.
+
+**Dev.** With a server running:
+
+```
+cd crates/deck-desktop
+cargo tauri dev
+```
+
+This runs `npm --prefix ../web run dev` (Vite on port 5173, whose proxy already forwards `/auth`, `/channels`, `/ws`, … to the local server) and opens the shell against `http://localhost:5173`. Pointing the shell at a non-localhost server: set `DECK_SERVER_URL` (or pass `--url`) before launching.
+
+**Release (signing + installer).** On the build machine:
+
+1. Generate the updater signing keypair. The private key file lands in the crate directory and is gitignored — never commit it:
+
+   ```
+   cargo tauri signer generate -w deck-desktop.key
+   ```
+
+2. Paste the **public** key into `crates/deck-desktop/tauri.conf.json` → `plugins.updater.pubkey` (replacing the `CHANGE_ME` placeholder — until then `tauri build` fails and update checks report an invalid key, by design). Also set `plugins.updater.endpoint` to your internal update feed (the committed value is a neutral placeholder).
+3. Build:
+
+   ```
+   cargo tauri build
+   ```
+
+   The NSIS installer lands in `target/release/bundle/nsis/` (per-user install, no one-click mode, no language selector — see `plugins.nsis`). Keep `version` in `tauri.conf.json` in sync with the server release the shell ships against, so the update feed's version comparison is meaningful.
+
+**Update feed expectations.** The endpoint serves Tauri's standard `latest.json` (current `version`, optional notes/pub date, and per-platform artifact URL + signature). The feed is internal; `tauri build` signs the artifact with the key from step 1, and the app verifies that signature against the committed public key before offering to install — an artifact from any other key is rejected.
+
+**Not in CI on purpose.** CI (the `desktop` job, windows-latest + MSVC) runs format/clippy/`cargo check`/unit tests for the desktop crate, but never `tauri build`: NSIS bundling and updater signing belong to the release machine, and the committed repo deliberately carries no signing material.
+
 ## Rule for demonstration projects
 
 Any project intended for a public repository must be fully self-contained and free of personal, local, or environment-specific information.

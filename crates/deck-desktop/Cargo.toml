@@ -1,0 +1,32 @@
+# C10b: Deck desktop shell (Tauri 2).
+#
+# NOTE: no path dependency on deck-server, on purpose — the desktop app is a
+# pure shell that loads the Deck server's URL in a webview (the same HTTP/WS
+# surface a browser uses), so the server stays a standalone binary and the
+# two can be released/updated independently.
+[package]
+name = "deck-desktop"
+description = "Deck desktop shell (Tauri 2): webview pointed at the Deck server, tray + unread badge, global hotkey, NSIS installer, signed internal auto-update"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# tray-icon: the tray + unread-badge surface (not in Tauri's default
+# features). protocol-asset: kept from the C10b spec for future local-asset
+# previews even though the current shell only loads the remote server URL —
+# REQUIRED to be paired with app.security.assetProtocol in tauri.conf.json
+# (empty scope: no local file is served; file previews use the server's
+# /files HTTP endpoint), otherwise tauri-build's feature allowlist check
+# fails the build. image-png: enables tauri::image::Image::from_bytes for
+# the embedded tray icon (PNG decoded via tauri's own `image` dependency).
+# All three feature names verified against the pinned tauri 2.13 feature
+# list.
+tauri = { version = "2", features = ["tray-icon", "protocol-asset", "image-png"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-dialog = "2"
+serde_json = "1"
