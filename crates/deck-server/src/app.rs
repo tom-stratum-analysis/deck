@@ -10,7 +10,7 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 use crate::{
-    admin, admin_audit, auth_api, bots, export, files_api, hub::Hub, ldap, messages,
+    admin, admin_audit, auth_api, bots, export, files_api, hub::Hub, huddle, ldap, messages,
     metrics::Metrics, notifications, oidc, pins, push, requests, scim, sessions::Sessions, sso,
     static_srv, ws,
 };
@@ -39,6 +39,9 @@ pub struct AppState {
     /// C10a: Web Push (VAPID) state. `enabled == false` = the push
     /// endpoints 503 and the fan-out is a no-op.
     pub push: push::PushState,
+    /// C11: voice huddle (LiveKit) state. `enabled == false` = the huddle
+    /// status reports disabled and the token endpoint 503s.
+    pub huddle: huddle::HuddleState,
 }
 
 /// JSON API error: `{"error": "<message>"}` with the given status.
@@ -176,6 +179,9 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             // Subscription rows are private preferences: intentionally
             // unaudited (see push.rs module docs).
             .merge(push::routes())
+            // C11: voice huddles — the enabled probe (any authenticated
+            // user) and the member-gated LiveKit token mint.
+            .merge(huddle::routes())
             .route("/users", get(auth_api::list_users))
             // C8a: feature/bug request queue (the visible backlog board).
             // Reads are open to every member; PATCH is admin-only inside

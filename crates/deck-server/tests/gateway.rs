@@ -4904,3 +4904,221 @@ async fn push_disabled_mode() {
         "disabled mode stores nothing"
     );
 }
+
+/// C11: voice huddles.
+///
+/// The JWT itself is verified OFFLINE by the unit tests (build + decode
+/// against the crate's verifier). These gated tests cover the ENDPOINTS
+/// against the real binary: the disabled gate (the default test config
+/// leaves LiveKit unconfigured) and the enabled path with FAKE
+/// credentials — token issuance signs HS256 locally and never contacts a
+/// LiveKit server, so no test reaches the network beyond the test server
+/// itself.
+///
+/// Obviously-fake LiveKit fixture credentials (key: 10 alphanumeric,
+/// secret: 20+ — the shape LiveKit keys have; nothing real).
+const LIVEKIT_TEST_KEY: &str = "FAKEKEY000";
+const LIVEKIT_TEST_SECRET: &str = "fakesecret0000000000000000000";
+
+/// Decode a JWT payload WITHOUT verifying the signature (the signature
+/// itself is unit-tested offline against the crate's TokenVerifier; here
+/// we only inspect the claims).
+fn jwt_payload(token: &str) -> serde_json::Value {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let part = token
+        .split('.')
+        .nth(1)
+        .expect("a JWT has a payload segment");
+    let bytes = URL_SAFE_NO_PAD
+        .decode(part.as_bytes())
+        .expect("the payload is base64url");
+    serde_json::from_slice(&bytes).expect("the payload is JSON")
+}
+
+#[tokio::test]
+async fn huddle_disabled_mode() {
+    let Some(pg_url) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = Server::spawn(&pg_url)
+        .await
+        .expect("spawn deck (voice unconfigured by default)");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+    let email = format!("c11-{}@example.com", Uuid::new_v4());
+    let (access, _, _) = register(&client, &base, &email, "correct-horse-9")
+        .await
+        .expect("register");
+
+    // Status: readable by any authenticated user; disabled, no URL exposed.
+    let resp = client
+        .get(format!("{base}/huddle/status"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "status is 200 for an authenticated user"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["enabled"], false, "voice disabled when unconfigured");
+    assert!(v["livekit_url"].is_null(), "no URL exposed when disabled");
+
+    // Unauthenticated -> 401 (same convention as the other bearer routes).
+    let resp = client
+        .get(format!("{base}/huddle/status"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+
+    // Channel (the creator is a member) + the token endpoint -> 503.
+    let channel_name = format!("c11-{}-disabled", Uuid::new_v4());
+    let resp = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "name": channel_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let channel_id = resp.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let resp = client
+        .post(format!("{base}/channels/{channel_id}/huddle/token"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        503,
+        "the token endpoint 503s when voice is disabled"
+    );
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"].as_str().unwrap(), "voice disabled");
+}
+
+#[tokio::test]
+async fn huddle_token_enabled() {
+    let Some(pg_url) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    // A second server with FAKE LiveKit credentials — no LiveKit server is
+    // needed: token issuance signs HS256 locally.
+    let server = Server::spawn_with_env(
+        &pg_url,
+        &[
+            ("DECK_LIVEKIT_URL", "http://127.0.0.1:7880"),
+            ("DECK_LIVEKIT_API_KEY", LIVEKIT_TEST_KEY),
+            ("DECK_LIVEKIT_API_SECRET", LIVEKIT_TEST_SECRET),
+        ],
+    )
+    .await
+    .expect("spawn deck with fake LiveKit config");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let email = format!("c11-{}@example.com", Uuid::new_v4());
+    let (access, _, user) = register(&client, &base, &email, "correct-horse-9")
+        .await
+        .expect("register");
+    let user_id = user["id"].as_str().unwrap().to_string();
+
+    // Status: enabled, with the ws-form URL derived from the http config.
+    let resp = client
+        .get(format!("{base}/huddle/status"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["enabled"], true, "voice enabled when configured");
+    assert_eq!(v["livekit_url"].as_str(), Some("ws://127.0.0.1:7880"));
+
+    // A member mints a token: the room is `huddle_` + channel id, the URL
+    // is the ws form, and the claims decode to the expected values.
+    let channel_name = format!("c11-{}-enabled", Uuid::new_v4());
+    let resp = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "name": channel_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    let channel_id = resp.json::<serde_json::Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let expected_room = format!("huddle_{channel_id}");
+    let resp = client
+        .post(format!("{base}/channels/{channel_id}/huddle/token"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "a member mints a huddle token");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    let token = v["token"].as_str().expect("token").to_string();
+    assert_eq!(v["room"].as_str(), Some(expected_room.as_str()));
+    assert_eq!(v["livekit_url"].as_str(), Some("ws://127.0.0.1:7880"));
+    let payload = jwt_payload(&token);
+    assert_eq!(
+        payload["sub"].as_str(),
+        Some(user_id.as_str()),
+        "identity is the Deck user id"
+    );
+    assert_eq!(
+        payload["name"].as_str(),
+        Some("It User"),
+        "name is the display name"
+    );
+    assert_eq!(
+        payload["iss"].as_str(),
+        Some(LIVEKIT_TEST_KEY),
+        "issuer is the API key"
+    );
+    assert_eq!(
+        payload["video"]["room"].as_str(),
+        Some(expected_room.as_str())
+    );
+    assert_eq!(payload["video"]["roomJoin"], true);
+    assert_eq!(payload["video"]["canPublish"], true);
+    assert_eq!(payload["video"]["canSubscribe"], true);
+    assert_eq!(payload["video"]["canPublishData"], true);
+    assert!(
+        payload["video"].get("roomCreate").is_none(),
+        "no room create grant"
+    );
+
+    // A non-member is gated like every other channel endpoint (403).
+    let email2 = format!("c11-{}-other@example.com", Uuid::new_v4());
+    let (access2, _, _) = register(&client, &base, &email2, "correct-horse-9")
+        .await
+        .expect("register a second user");
+    let resp = client
+        .post(format!("{base}/channels/{channel_id}/huddle/token"))
+        .bearer_auth(&access2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403, "non-members cannot mint huddle tokens");
+
+    // A non-existent channel 404s (the ensure_member convention).
+    let resp = client
+        .post(format!("{base}/channels/{}/huddle/token", Uuid::new_v4()))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+}

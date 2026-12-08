@@ -57,6 +57,12 @@ jwt-simple = { version = "0.12", default-features = false, features = ["pure-rus
 # C10a: base64url (no padding) VAPID key encoding, shared by vapid-gen,
 # the /me/vapid-public-key response, and the boot-time key parse.
 base64 = "0.22"
+# C11: LiveKit access-token (JWT) issuance for voice huddles. Only the
+# `access-token` feature is enabled — NOT the default `services` feature,
+# which would pull the full API HTTP client (progenitor/reqwest codegen)
+# that Deck never calls: rooms are auto-created by the LiveKit server on
+# first join (no CreateRoom call), and Deck mints JWTs locally offline.
+livekit-api = { version = "0.12", default-features = false, features = ["access-token"] }
 
 [dev-dependencies]
 ctor = "0.4"

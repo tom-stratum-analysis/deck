@@ -21,6 +21,7 @@ pub mod envfile;
 pub mod export;
 pub mod files_api;
 pub mod hub;
+pub mod huddle;
 pub mod init;
 pub mod ldap;
 pub mod mentions;

@@ -36,5 +36,50 @@ services:
       timeout: 3s
       retries: 10
 
+  # ── C11: voice huddles (optional) ───────────────────────────────────────
+  # LiveKit server for the audio-only huddles. OFF by default — Deck runs
+  # fine without it (voice disabled, the web app hides the mic button).
+  # Start it with the `voice` profile:
+  #   docker compose --env-file deck.env up -d --build --profile voice
+  #
+  # KEYS (first boot): with no keys configured, LiveKit generates an API
+  # key + secret and prints them to the container logs
+  # (`docker compose logs livekit`). Copy the printed pair into deck.env —
+  # that is what the Deck server signs huddle tokens with:
+  #   DECK_LIVEKIT_URL=http://127.0.0.1:7880   (the address BROWSERS reach)
+  #   DECK_LIVEKIT_API_KEY=<printed key>
+  #   DECK_LIVEKIT_API_SECRET=<printed secret>
+  # Then restart deck. To keep the SAME keys across livekit container
+  # restarts (without it, each restart generates a fresh pair and huddle
+  # tokens minted before the restart stop verifying), set in this service:
+  #   environment:
+  #     LIVEKIT_KEYS: ${DECK_LIVEKIT_API_KEY}:${DECK_LIVEKIT_API_SECRET}
+  # (compose interpolates from --env-file deck.env). Nothing that looks
+  # like a real key is committed in this file — see deck.env.example.
+  livekit:
+    image: livekit/livekit-server:latest
+    profiles: ["voice"]
+    command:
+      # Keep the media UDP ports inside 7881-7882 instead of the default
+      # 50000-60000 range — a tiny port surface on the tailnet. (If a
+      # livekit-server release ever changes these flag names, pass the
+      # equivalent rtc.port_range_start/end via a config file instead and
+      # expose whatever UDP range it picks.)
+      - --rtc.port_range_start=7881
+      - --rtc.port_range_end=7882
+    ports:
+      # API + browser WebSocket signaling (TCP).
+      - "7880:7880"
+      # WebRTC media (UDP).
+      - "7881-7882:7881-7882/udp"
+    healthcheck:
+      # The image exposes no HTTP health endpoint; the API listens on
+      # 7880, so a TCP probe is the check (the image is plain alpine,
+      # busybox nc is available).
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 7880 || exit 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
 volumes:
   deck_pgdata:

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useAuth } from "./auth";
 import { Shell } from "./components/Shell";
 import { LoginPage } from "./components/LoginPage";
@@ -32,6 +32,27 @@ export function App() {
     };
   }, [userId, api]);
 
+  // C11: voice huddle status (boot probe, same posture as the push
+  // re-sync): the TopBar's mic button is visible ONLY when the server says
+  // voice is configured. Best-effort — a failed probe just keeps the
+  // button hidden.
+  const [huddleEnabled, setHuddleEnabled] = useState(false);
+  useEffect(() => {
+    if (!userId) return;
+    let cancelled = false;
+    api
+      .huddleStatus()
+      .then((s) => {
+        if (!cancelled) setHuddleEnabled(s.enabled);
+      })
+      .catch(() => {
+        // non-fatal: voice stays hidden until the next boot
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [userId, api]);
+
   if (!ready) {
     return (
       <div className="flex h-full items-center justify-center bg-shell-950">
@@ -46,5 +67,5 @@ export function App() {
   if (!user) return <LoginPage />;
   // C6: invited accounts must pick a real password before seeing the app.
   if (user.must_change_password) return <ChangePassword />;
-  return <Shell />;
+  return <Shell huddleEnabled={huddleEnabled} />;
 }

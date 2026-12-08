@@ -103,6 +103,73 @@ pub fn oidc_settings(
     }))
 }
 
+/// C11: resolved LiveKit settings (DECK_LIVEKIT_*). All values trimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveKitSettings {
+    /// LiveKit server API base (http(s)://host[:port][/path]).
+    pub api_url: String,
+    /// API key — exactly 10 alphanumeric characters (LiveKit's documented
+    /// key format; the key is never served to clients, only used to sign).
+    pub api_key: String,
+    /// API secret — at least 20 alphanumeric characters.
+    pub api_secret: String,
+}
+
+/// C11: parse + validate the LiveKit env vars. `Ok(None)` when all three
+/// are blank/absent (voice disabled — the web app hides the mic button and
+/// the token endpoint 503s); `Err` with a clear message when only some are
+/// set (no half-configured voice) or when a value is malformed: the URL
+/// must be http(s) with a host, the key must be exactly 10 alphanumeric
+/// characters, the secret at least 20.
+pub fn livekit_settings(
+    api_url: &str,
+    api_key: &str,
+    api_secret: &str,
+) -> Result<Option<LiveKitSettings>, String> {
+    let api_url = api_url.trim();
+    let api_key = api_key.trim();
+    let api_secret = api_secret.trim();
+    if api_url.is_empty() && api_key.is_empty() && api_secret.is_empty() {
+        return Ok(None);
+    }
+    if api_url.is_empty() || api_key.is_empty() || api_secret.is_empty() {
+        return Err(
+            "DECK_LIVEKIT_URL, DECK_LIVEKIT_API_KEY and DECK_LIVEKIT_API_SECRET must be set \
+             together (all three, or none) — voice is disabled only when all three are blank"
+                .to_string(),
+        );
+    }
+    let parsed = url::Url::parse(api_url).map_err(|_| {
+        format!("DECK_LIVEKIT_URL must be an absolute http(s) URL, got {api_url:?}")
+    })?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!(
+            "DECK_LIVEKIT_URL must use the http or https scheme, got {api_url:?}"
+        ));
+    }
+    match parsed.host_str() {
+        Some(host) if !host.is_empty() => {}
+        _ => return Err(format!("DECK_LIVEKIT_URL has no host, got {api_url:?}")),
+    }
+    if api_key.len() != 10 || !api_key.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "DECK_LIVEKIT_API_KEY must be exactly 10 alphanumeric characters (LiveKit's key format), got {} chars",
+            api_key.len()
+        ));
+    }
+    if api_secret.len() < 20 || !api_secret.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "DECK_LIVEKIT_API_SECRET must be at least 20 alphanumeric characters, got {} chars",
+            api_secret.len()
+        ));
+    }
+    Ok(Some(LiveKitSettings {
+        api_url: api_url.to_string(),
+        api_key: api_key.to_string(),
+        api_secret: api_secret.to_string(),
+    }))
+}
+
 /// C7a: parse + validate the LDAP/AD env vars. `Ok(None)` when the URL is
 /// blank/absent (LDAP SSO off); `Err` with a clear message otherwise.
 pub fn ldap_settings(
@@ -400,5 +467,94 @@ mod tests {
         assert!(smtp_from("@localhost").is_err(), "empty local");
         assert!(smtp_from("deck").is_err(), "no at sign");
         assert!(smtp_from("deck@a@b").is_err(), "two at signs");
+    }
+
+    // C11: LiveKit config matrix. Obviously-fake fixture credentials shaped
+    // like real LiveKit keys (key: 10 alphanumeric, secret: 20+).
+    const LK_KEY: &str = "FAKEKEY000";
+    const LK_SECRET: &str = "fakesecret0000000000000000000";
+
+    #[test]
+    fn livekit_settings_matrix() {
+        // All blank / whitespace-only -> voice disabled (None), not an error.
+        assert_eq!(livekit_settings("", "", "").unwrap(), None);
+        assert_eq!(livekit_settings("  ", "\t", " ").unwrap(), None);
+        // Partial -> error (no half-configured voice).
+        assert!(livekit_settings("http://127.0.0.1:7880", "", "").is_err());
+        assert!(livekit_settings("http://127.0.0.1:7880", LK_KEY, "").is_err());
+        assert!(livekit_settings("", LK_KEY, LK_SECRET).is_err());
+        assert!(livekit_settings("", "", LK_SECRET).is_err());
+        assert!(livekit_settings("", LK_KEY, "").is_err());
+        // Bad URL shapes.
+        assert!(
+            livekit_settings("ftp://127.0.0.1:7880", LK_KEY, LK_SECRET).is_err(),
+            "non-http scheme"
+        );
+        assert!(
+            livekit_settings("nope", LK_KEY, LK_SECRET).is_err(),
+            "unparseable"
+        );
+        assert!(
+            livekit_settings("http://", LK_KEY, LK_SECRET).is_err(),
+            "no host"
+        );
+        assert!(
+            livekit_settings("127.0.0.1:7880", LK_KEY, LK_SECRET).is_err(),
+            "no scheme"
+        );
+        // Key shape: exactly 10 alphanumeric.
+        assert!(
+            livekit_settings("http://127.0.0.1:7880", "fakekey", LK_SECRET).is_err(),
+            "9 chars"
+        );
+        assert!(
+            livekit_settings("http://127.0.0.1:7880", "FAKEKEY0000", LK_SECRET).is_err(),
+            "11 chars"
+        );
+        assert!(
+            livekit_settings("http://127.0.0.1:7880", "FAKE-KEY!!", LK_SECRET).is_err(),
+            "non-alnum"
+        );
+        assert!(
+            livekit_settings("http://127.0.0.1:7880", "", LK_SECRET).is_err(),
+            "blank"
+        );
+        // Secret shape: 20+ alphanumeric.
+        assert!(
+            livekit_settings("http://127.0.0.1:7880", LK_KEY, "short").is_err(),
+            "too short"
+        );
+        assert!(
+            livekit_settings("http://127.0.0.1:7880", LK_KEY, "fakesecret").is_err(),
+            "8 chars"
+        );
+        assert!(
+            livekit_settings(
+                "http://127.0.0.1:7880",
+                LK_KEY,
+                "fakesecret000000000000000000!"
+            )
+            .is_err(),
+            "non-alnum"
+        );
+        // Valid.
+        let Some(s) = livekit_settings("http://127.0.0.1:7880", LK_KEY, LK_SECRET).unwrap() else {
+            panic!("valid settings must resolve");
+        };
+        assert_eq!(s.api_url, "http://127.0.0.1:7880");
+        assert_eq!(s.api_key, LK_KEY);
+        assert_eq!(s.api_secret, LK_SECRET);
+        // Whitespace around values is trimmed; https is accepted.
+        let Some(s) = livekit_settings(
+            "  https://lk.example.com:8443/lk  ",
+            " FAKEKEY000 ",
+            " fakesecret0000000000000000000 ",
+        )
+        .unwrap() else {
+            panic!("trimmed settings must resolve");
+        };
+        assert_eq!(s.api_url, "https://lk.example.com:8443/lk");
+        assert_eq!(s.api_key, LK_KEY);
+        assert_eq!(s.api_secret, LK_SECRET);
     }
 }

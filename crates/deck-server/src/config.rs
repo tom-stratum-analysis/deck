@@ -40,6 +40,10 @@ pub struct Config {
     /// env vars blank) = push off: the endpoints 503 and the fan-out is a
     /// no-op (logged at boot).
     pub push: crate::push::VapidConfig,
+    /// C11: LiveKit settings (DECK_LIVEKIT_*). `None` = voice disabled:
+    /// /huddle/status reports disabled and the token endpoint 503s
+    /// (logged at boot). A partially set trio fails startup (validated).
+    pub livekit: Option<validate::LiveKitSettings>,
 }
 
 /// Path of the local env file (DECK_ENV_FILE, default `./deck.env`).
@@ -120,6 +124,14 @@ pub fn load() -> Result<Config, String> {
         &std::env::var("DECK_VAPID_PRIVATE_KEY").unwrap_or_default(),
         &std::env::var("DECK_VAPID_SUBJECT").unwrap_or_default(),
     )?;
+    // C11: LiveKit voice huddles. All three blank = disabled (the web app
+    // hides the mic button; the token endpoint 503s). A partially set trio
+    // or a malformed value fails startup (see validate::livekit_settings).
+    let livekit = validate::livekit_settings(
+        &std::env::var("DECK_LIVEKIT_URL").unwrap_or_default(),
+        &std::env::var("DECK_LIVEKIT_API_KEY").unwrap_or_default(),
+        &std::env::var("DECK_LIVEKIT_API_SECRET").unwrap_or_default(),
+    )?;
     Ok(Config {
         host,
         port,
@@ -132,6 +144,7 @@ pub fn load() -> Result<Config, String> {
         ldap,
         scim_token,
         push,
+        livekit,
     })
 }
 
@@ -164,6 +177,10 @@ mod tests {
         // C10a: push is off unless configured.
         std::env::remove_var("DECK_VAPID_PRIVATE_KEY");
         std::env::remove_var("DECK_VAPID_SUBJECT");
+        // C11: voice is off unless configured.
+        std::env::remove_var("DECK_LIVEKIT_URL");
+        std::env::remove_var("DECK_LIVEKIT_API_KEY");
+        std::env::remove_var("DECK_LIVEKIT_API_SECRET");
         let c = load().expect("load with defaults");
         assert_eq!(c.host, std::net::IpAddr::from([127, 0, 0, 1]));
         assert_eq!(c.port, 8080);
@@ -179,6 +196,8 @@ mod tests {
         assert!(c.scim_token.is_none());
         // C10a: push is disabled by default (no VAPID key configured).
         assert!(!c.push.enabled);
+        // C11: voice is disabled by default (no LiveKit configured).
+        assert!(c.livekit.is_none());
 
         std::env::set_var("DECK_PORT", "not-a-port");
         let err = load().expect_err("bad port must fail");

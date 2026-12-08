@@ -12,6 +12,8 @@ import type {
   CompanySettings,
   DirectoryUser,
   FileAttachment,
+  HuddleStatus,
+  HuddleToken,
   Message,
   MessagePage,
   NotificationList,
@@ -424,6 +426,26 @@ export class Api {
       `/me/push-subscription?endpoint=${encodeURIComponent(endpoint)}`,
       { method: "DELETE" },
     );
+  }
+
+  // ── C11: voice huddles (LiveKit) ───────────────────────────────────────
+  // NOTE: voice is OUT-OF-BAND the same way Web Push is — audio flows
+  // browser <-> LiveKit container directly (its own WebSocket + WebRTC),
+  // so machine.ts / client.ts are deliberately NOT involved: no new Deck
+  // WS envelope exists.
+
+  /** C11: whether voice huddles are configured (drives the mic button). */
+  async huddleStatus(): Promise<HuddleStatus> {
+    return this.request<HuddleStatus>("/huddle/status");
+  }
+
+  /** C11: mint a short-lived LiveKit token for this channel's huddle room
+   * (member-gated server-side). 503 {error:'voice disabled'} when voice
+   * is unconfigured. */
+  async huddleToken(channelId: string): Promise<HuddleToken> {
+    return this.request<HuddleToken>(`/channels/${channelId}/huddle/token`, {
+      method: "POST",
+    });
   }
 
   /** C6: the caller's effective level for a channel (default 'always'). */

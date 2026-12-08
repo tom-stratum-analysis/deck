@@ -12,6 +12,11 @@
  *  - resuming:   connected; waiting for replay_done on one or more
  *                channels (resume requests were sent).
  *  - closed:     connection dead; a reconnect is scheduled.
+ *
+ * C11 note (decision): voice huddles add NO state or event to this
+ * machine — audio rides LiveKit's own WebSocket/WebRTC connection
+ * (HuddleModal.tsx), not Deck's WS lane, so there is nothing for the
+ * client machine to model (same out-of-band posture as Web Push).
  */
 
 export interface ChannelCursor {

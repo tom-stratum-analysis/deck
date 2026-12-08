@@ -38,7 +38,7 @@ interface UnreadMeta {
 
 const TYPING_DECAY_MS = 3000;
 
-export function Shell() {
+export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
   const { user, api, getAccessToken, clearSession } = useAuth();
   const [channels, setChannels] = useState<Channel[]>([]);
   const [channelsLoading, setChannelsLoading] = useState(true);
@@ -678,6 +678,9 @@ export function Shell() {
               presence={presenceUsers}
               onOpenSettings={() => setSettingsOpen(true)}
               onLeft={handleLeft}
+              // C11: voice huddles — the mic button is only visible when
+              // the server says voice is configured (boot probe).
+              huddleEnabled={huddleEnabled}
               bell={
                 <NotificationBell
                   items={notifItems}

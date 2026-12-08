@@ -388,3 +388,22 @@ export interface CommandResult {
   /** The reminder text as stored. */
   text: string;
 }
+
+// ── C11: voice huddles (LiveKit) ─────────────────────────────────────────
+
+/** C11: GET /huddle/status — whether voice huddles are configured. */
+export interface HuddleStatus {
+  enabled: boolean;
+  /** ws/wss URL the browser connects to (null when disabled). */
+  livekit_url: string | null;
+}
+
+/** C11: POST /channels/:id/huddle/token — member-gated. */
+export interface HuddleToken {
+  /** Short-lived (1 h) LiveKit access token. */
+  token: string;
+  /** The LiveKit room name (`huddle_` + channel id). */
+  room: string;
+  /** ws/wss URL to connect to. */
+  livekit_url: string;
+}

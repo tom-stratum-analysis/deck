@@ -285,3 +285,40 @@ export function DownloadIcon({ className }: IconProps) {
     </svg>
   );
 }
+
+/** C11: microphone (voice huddles). */
+export function MicIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="7.5" y="2.5" width="5" height="9" rx="2.5" />
+      <path d="M5 9.5a5 5 0 0 0 10 0" strokeLinecap="round" />
+      <path d="M10 14.5V17M7.5 17h5" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** C11: microphone muted. */
+export function MicOffIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="7.5" y="2.5" width="5" height="9" rx="2.5" />
+      <path d="M5 9.5a5 5 0 0 0 10 0" strokeLinecap="round" />
+      <path d="M10 14.5V17M7.5 17h5" strokeLinecap="round" />
+      <path d="m3.5 3.5 13 13" strokeLinecap="round" />
+    </svg>
+  );
+}

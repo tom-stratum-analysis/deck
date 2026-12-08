@@ -118,6 +118,40 @@ This runs `npm --prefix ../web run dev` (Vite on port 5173, whose proxy already 
 
 **Not in CI on purpose.** CI (the `desktop` job, windows-latest + MSVC) runs format/clippy/`cargo check`/unit tests for the desktop crate, but never `tauri build`: NSIS bundling and updater signing belong to the release machine, and the committed repo deliberately carries no signing material.
 
+## Voice huddles (LiveKit)
+
+Voice huddles (C11) are audio-only huddle rooms inside channels, backed by a self-hosted [LiveKit](https://livekit.io/) server. Deck does no WebRTC itself: audio flows directly between the browser and the LiveKit container. Deck's role is (1) telling the web app whether voice is configured (`GET /huddle/status`) and (2) minting a short-lived LiveKit access token (JWT, HS256, 1 h TTL) for a **member** of the channel (`POST /channels/{id}/huddle/token`) — the token is bound to that channel's room and grants publish/subscribe only (no admin, no room creation).
+
+**One huddle per channel (Slack-style).** The room name is a pure function of the channel id (`huddle_` + channel id), so everyone in the channel lands in the same room and Deck stores no per-room state. The LiveKit server auto-creates the room on first join (no explicit CreateRoom call); its `empty_timeout` (~5 min) closes it again when everyone leaves.
+
+**Enabling voice.** Voice is off by default; enabling it takes three steps:
+
+1. Start the optional LiveKit container (defined under the `voice` profile in `compose.yaml`):
+
+   ```
+   docker compose --env-file deck.env up -d --build --profile voice
+   ```
+
+   On first boot with no keys configured, LiveKit **generates an API key and secret and prints them to the container logs** (`docker compose logs livekit`). (Alternatively: `docker run --rm livekit/livekit-server:latest generate-keys`.)
+
+2. Put the values in `deck.env` (see `deck.env.example`) and restart deck:
+
+   - `DECK_LIVEKIT_URL` — the LiveKit API address **the browsers reach** (`http://127.0.0.1:7880` locally). The server derives the `ws`/`wss` URL the browser connects with and serves it; only the key/secret never leave the server process.
+   - `DECK_LIVEKIT_API_KEY` / `DECK_LIVEKIT_API_SECRET` — the printed pair (key: 10 alphanumeric, secret: 20+ alphanumeric). These sign the huddle tokens; a partially configured trio fails startup with a clear error.
+   - To keep the same keys across LiveKit container restarts, set `LIVEKIT_KEYS: ${DECK_LIVEKIT_API_KEY}:${DECK_LIVEKIT_API_SECRET}` in the `livekit` service (see the comment block in `compose.yaml`). Without it, each restart generates a fresh pair and previously minted tokens stop verifying.
+
+With nothing set the server logs `voice: disabled (LiveKit not configured)` at boot, the huddle endpoints return `503 {error:'voice disabled'}`, and the web app hides the mic button — same disabled-mode posture as Web Push.
+
+**User side.** In a channel, the mic button in the top bar opens the huddle: the browser requests a join token, connects to LiveKit (WebSocket signaling + WebRTC media), and captures the microphone (`getUserMedia`) — a permission denial leaves you in the room listening-only with a retry banner. The participant list shows everyone in the room (name from the token, speaking ring, muted state), with your own mute toggle and a Leave button. The modal tears the connection down on close, channel switch, or unmount.
+
+**Ports.** `7880/tcp` — API + browser WebSocket signaling; `7881-7882/udp` — WebRTC media (constrained from the default 50000-60000 range; see `compose.yaml`). Browsers need a **secure origin** (`https://` or `http://localhost`) to access the microphone; on plain `http://` huddles stay visible but the browser refuses capture (the listen-only state above).
+
+**No TURN in v1 (by decision).** Media relies on WebRTC host candidates — i.e. participants on the same network/tailnet as the container. Participants joining from outside the tailnet would need a TURN server configured on the LiveKit side (`turn_servers:` / the TURN ports); that is a deployment concern for a later phase, not a code change.
+
+**Not in v1 (documented future items).** Screen share (audio-only for now), and webhook-driven "huddle started" channel announcements (the room lifecycle is not currently mirrored into the channel history).
+
+**What is exercised where.** The JWT path is verified **offline** in unit tests (a token is built and decoded against the crate's own verifier — claims, grants, TTL); the endpoints are covered by gated integration tests against the real binary (disabled 503s, member/non-member gating, room/URL/claims of a minted token) with fake credentials — no test ever contacts a LiveKit server. Actual audio (container, ports, mic) is exercised manually per the steps above; it is not part of CI.
+
 ## Rule for demonstration projects
 
 Any project intended for a public repository must be fully self-contained and free of personal, local, or environment-specific information.

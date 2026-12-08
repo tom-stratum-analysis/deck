@@ -15,8 +15,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use deck_server::{
-    app, bots, config, db, digest, envfile, hub, init, metrics, push, retention, sessions, sso,
-    validate,
+    app, bots, config, db, digest, envfile, hub, huddle, init, metrics, push, retention, sessions,
+    sso, validate,
 };
 
 #[derive(Parser)]
@@ -169,6 +169,30 @@ async fn serve() -> ExitCode {
         println!("push: disabled (no VAPID key)");
     }
 
+    // C11: voice huddles (LiveKit). When configured, the client WebSocket
+    // URL is derived ONCE here (a malformed value fails startup, not first
+    // join) and the API key/secret stay in HuddleState — never logged,
+    // never served to clients (only the derived ws URL is).
+    let huddle = match huddle::HuddleState::from_config(&config.livekit) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if huddle.enabled {
+        println!(
+            "voice: enabled (LiveKit at {})",
+            config
+                .livekit
+                .as_ref()
+                .expect("enabled implies settings")
+                .api_url
+        );
+    } else {
+        println!("voice: disabled (LiveKit not configured)");
+    }
+
     // C7b: message retention sweep. Daily (first run 5 min after boot, then
     // every 24h) it deletes messages older than company_settings.retention_days
     // when that policy is set; NULL (the default) = keep forever, so the
@@ -212,6 +236,7 @@ async fn serve() -> ExitCode {
         max_upload_mb: config.max_upload_mb,
         sso,
         push,
+        huddle,
     };
 
     let addr = SocketAddr::new(config.host, config.port);

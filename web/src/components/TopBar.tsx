@@ -3,7 +3,8 @@ import type { Channel, NotifyLevel } from "../types";
 import { useAuth } from "../auth";
 import type { WsPhase } from "../ws/client";
 import { Avatar } from "./Avatar";
-import { ChevronIcon, DownloadIcon, GearIcon } from "./icons";
+import { ChevronIcon, DownloadIcon, GearIcon, MicIcon } from "./icons";
+import { HuddleModal } from "./HuddleModal";
 
 const LEVELS: { value: NotifyLevel; label: string }[] = [
   { value: "always", label: "Always notify" },
@@ -18,6 +19,7 @@ export function TopBar({
   bell,
   onOpenSettings,
   onLeft,
+  huddleEnabled,
 }: {
   channel: Channel;
   wsPhase: WsPhase;
@@ -29,11 +31,17 @@ export function TopBar({
   onOpenSettings: () => void;
   /** C6: the user left this channel (the Shell drops it from the list). */
   onLeft?: (channelId: string) => void;
+  /** C11: voice huddles configured on the server (boot probe) — the mic
+   * button is hidden entirely when false. */
+  huddleEnabled: boolean;
 }) {
   const { api } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
   const [level, setLevel] = useState<NotifyLevel | null>(null);
   const [busy, setBusy] = useState(false);
+  // C11: the huddle modal is open for THIS channel (the modal is keyed by
+  // channel.id below, so a channel switch tears the old room down).
+  const [huddleOpen, setHuddleOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   // The TopBar is remounted per channel (keyed in the Shell), so a fetch on
@@ -220,6 +228,22 @@ export function TopBar({
             </span>
           </div>
         )}
+        {/* C11: voice huddle — audio only, one per channel. Hidden when
+         * the server has no LiveKit configured (the App boot probe). */}
+        {huddleEnabled && (
+          <button
+            type="button"
+            onClick={() => setHuddleOpen(true)}
+            title={huddleOpen ? "Huddle in progress" : "Start a voice huddle (audio only)"}
+            className={`rounded-md p-2 transition-colors ${
+              huddleOpen
+                ? "bg-brand-900/40 text-brand-300"
+                : "text-ink-500 hover:bg-shell-750 hover:text-ink-300"
+            }`}
+          >
+            <MicIcon className="h-5 w-5" />
+          </button>
+        )}
         {/* C6: notification bell (badge + panel) and personal settings. */}
         {bell}
         <button
@@ -231,6 +255,14 @@ export function TopBar({
           <GearIcon className="h-5 w-5" />
         </button>
       </div>
+      {huddleOpen && (
+        <HuddleModal
+          key={channel.id}
+          channelId={channel.id}
+          channelName={channel.name}
+          onClose={() => setHuddleOpen(false)}
+        />
+      )}
     </header>
   );
 }

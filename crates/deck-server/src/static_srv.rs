@@ -233,6 +233,8 @@ mod tests {
                 },
                 // C10a: push disabled (no VAPID key) — healthz never touches it.
                 push: crate::push::PushState::disabled(),
+                // C11: voice disabled (no LiveKit configured) — healthz never touches it.
+                huddle: crate::huddle::HuddleState::disabled(),
             }
         }
 
