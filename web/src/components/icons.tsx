@@ -211,3 +211,23 @@ export function CopyIcon({ className }: IconProps) {
     </svg>
   );
 }
+
+/** C8a: lightbulb (the feature/bug request queue). */
+export function LightbulbIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M10 2.5a5.5 5.5 0 0 0-3.2 9.96c.55.42.9.93.9 1.54v.5h4.6v-.5c0-.61.35-1.12.9-1.54A5.5 5.5 0 0 0 10 2.5Z"
+        strokeLinejoin="round"
+      />
+      <path d="M8 16h4M8.5 18h3" strokeLinecap="round" />
+    </svg>
+  );
+}

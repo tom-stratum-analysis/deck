@@ -3067,3 +3067,494 @@ async fn c7b_audit_log_and_retention() {
         "NULL policy (keep-forever default) is a no-op"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C8a: feature/bug request queue
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// C8a: feature/bug request queue — create + validation, seed-channel
+/// membership (register auto-join and the migration backfill), upvote
+/// toggling, the per-user open-request cap, admin triage (transitions,
+/// terminal states, assignees), audit rows, requester notifications
+/// (bell row + live WS user-lane frame), and the digest section.
+#[tokio::test]
+async fn c8a_request_queue() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&pg)
+        .await
+        .expect("direct pool for row assertions");
+    let admin_email = format!("c8a-{}@example.com", Uuid::new_v4());
+    let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // Bootstrap admin + two members. Registration auto-joins both seed
+    // channels (#general and #feature-requests).
+    let (admin_access, _, admin_user) = register(&client, &base, &admin_email, "correct-horse-9")
+        .await
+        .expect("bootstrap admin registers");
+    assert_eq!(
+        admin_user["role"], "admin",
+        "DECK_ADMIN_EMAIL registers as admin"
+    );
+    let admin_id: Uuid = admin_user["id"].as_str().unwrap().parse().unwrap();
+    let (a_access, _, a_user) = register_as(
+        &client,
+        &base,
+        &format!("c8a-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "It A",
+    )
+    .await
+    .expect("A registers");
+    let a_id: Uuid = a_user["id"].as_str().unwrap().parse().unwrap();
+    let (b_access, _, b_user) = register_as(
+        &client,
+        &base,
+        &format!("c8a-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "It B",
+    )
+    .await
+    .expect("B registers");
+    let b_id: Uuid = b_user["id"].as_str().unwrap().parse().unwrap();
+
+    // ── seed channel: register-time auto-join ───────────────────────────────
+    let fr_id: Uuid = sqlx::query_scalar(
+        "SELECT id FROM channels WHERE name = 'feature-requests' AND team_id IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the seed channel exists after migrate");
+    for (uid, who) in [(admin_id, "admin"), (a_id, "A"), (b_id, "B")] {
+        let n: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM channel_members WHERE channel_id = $1 AND user_id = $2",
+        )
+        .bind(fr_id)
+        .bind(uid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "{who} auto-joined #feature-requests on registration");
+    }
+
+    // ── migration backfill: pre-existing 'general' members ──────────────────
+    // Simulate a pre-C8a user (direct SQL insert, 'general' member only),
+    // then run the 0011 backfill statement verbatim — the same one the
+    // migrate path ran at startup for databases created before this chunk —
+    // and assert it granted #feature-requests.
+    let legacy_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO users (id, email, display_name, password_hash)
+         VALUES ($1, $2, 'Legacy It', 'not-a-real-hash-never-logged-in')
+         ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(legacy_id)
+    .bind(format!("c8a-legacy-{}@example.com", legacy_id.as_simple()))
+    .execute(&pool)
+    .await
+    .expect("legacy user insert");
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, user_id)
+         SELECT gc.id, $1 FROM channels gc
+         WHERE gc.name = 'general' AND gc.team_id IS NULL
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(legacy_id)
+    .execute(&pool)
+    .await
+    .expect("legacy general membership");
+    // The 0011 backfill, re-run here (NOT EXISTS makes it idempotent).
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, user_id)
+         SELECT fr.id, g.user_id
+         FROM channels fr
+         CROSS JOIN (
+           SELECT cm.user_id
+           FROM channel_members cm
+           JOIN channels gc ON gc.id = cm.channel_id
+           WHERE gc.name = 'general'
+         ) g
+         WHERE fr.name = 'feature-requests'
+           AND fr.team_id IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM channel_members x
+             WHERE x.channel_id = fr.id AND x.user_id = g.user_id)",
+    )
+    .execute(&pool)
+    .await
+    .expect("backfill re-run");
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_members WHERE channel_id = $1 AND user_id = $2",
+    )
+    .bind(fr_id)
+    .bind(legacy_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        n, 1,
+        "the backfill gave the legacy general member #feature-requests"
+    );
+
+    // ── create + validation ─────────────────────────────────────────────────
+    let r = client
+        .post(format!("{base}/requests"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({
+            "title": "Dark mode",
+            "body": "The UI is very bright.",
+            "kind": "feature"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "a member can file a request");
+    let created: serde_json::Value = r.json().await.unwrap();
+    let req_id = created["id"].as_str().unwrap().to_string();
+    assert_eq!(created["status"], "pending");
+    assert_eq!(created["vote_count"], 0);
+    assert_eq!(created["viewer_voted"], false, "the creator has not voted");
+
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM requests WHERE id = $1")
+        .bind(&req_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "the row exists");
+
+    // Audit: request.created with the requester as actor.
+    let (actor_id, actor_source): (Option<Uuid>, String) = sqlx::query_as(
+        "SELECT actor_id, actor_source FROM audit_events
+         WHERE action = 'request.created' AND target_id = $1",
+    )
+    .bind(&req_id)
+    .fetch_one(&pool)
+    .await
+    .expect("audit request.created row");
+    assert_eq!(actor_id, Some(a_id));
+    assert_eq!(actor_source, "user");
+
+    // Validation: unknown kind -> 400; 201-char title -> 400.
+    let r = client
+        .post(format!("{base}/requests"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({ "title": "x", "kind": "epic" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "unknown kind rejected");
+    let r = client
+        .post(format!("{base}/requests"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({ "title": "t".repeat(201) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "201-char title rejected");
+
+    // ── visible backlog: list + detail (any member) ─────────────────────────
+    let r = client
+        .get(format!("{base}/requests"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "members can read the backlog");
+    let page: serde_json::Value = r.json().await.unwrap();
+    let items = page["items"].as_array().unwrap();
+    let mine = items
+        .iter()
+        .find(|it| it["id"] == req_id)
+        .expect("the list contains the new request");
+    assert_eq!(mine["vote_count"], 0);
+    assert_eq!(mine["viewer_voted"], false, "B has not voted yet");
+
+    // Kind filter.
+    let r = client
+        .get(format!("{base}/requests?kind=bug"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    let page: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|it| it["kind"] == "bug"),
+        "kind filter only returns bugs"
+    );
+
+    // Unknown id -> 404.
+    let r = client
+        .get(format!("{base}/requests/00000000000000000000000000"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "unknown request id 404s");
+
+    // ── upvotes: toggle ──────────────────────────────────────────────────────
+    let r = client
+        .patch(format!("{base}/requests/{req_id}/vote"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["voted"], true, "first PATCH casts the vote");
+    assert_eq!(v["vote_count"], 1);
+
+    let r = client
+        .get(format!("{base}/requests/{req_id}"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    let one: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(one["viewer_voted"], true, "B's own vote is visible to B");
+    assert_eq!(one["vote_count"], 1);
+
+    // Toggle off, then on again (one vote stays for the digest below).
+    let r = client
+        .patch(format!("{base}/requests/{req_id}/vote"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["voted"], false, "second PATCH retracts the vote");
+    assert_eq!(v["vote_count"], 0);
+    let r = client
+        .patch(format!("{base}/requests/{req_id}/vote"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["vote_count"], 1, "third PATCH re-casts it");
+
+    // Voting an unknown request 404s.
+    let r = client
+        .patch(format!("{base}/requests/00000000000000000000000000/vote"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "voting an unknown request 404s");
+
+    // ── per-user open-request cap ────────────────────────────────────────────
+    // A has one open request; file four more (five total), then the sixth
+    // must be a 409.
+    let mut a_open = vec![req_id.clone()];
+    for i in 2..=5 {
+        let r = client
+            .post(format!("{base}/requests"))
+            .bearer_auth(&a_access)
+            .json(&serde_json::json!({ "title": format!("A open request {i}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 201, "open request {i}/5 accepted");
+        let v: serde_json::Value = r.json().await.unwrap();
+        a_open.push(v["id"].as_str().unwrap().to_string());
+    }
+    let r = client
+        .post(format!("{base}/requests"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({ "title": "one too many" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "the sixth open request is rejected");
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        err["error"].as_str().unwrap().contains("5 open requests"),
+        "the error names the cap: {err}"
+    );
+
+    // ── admin triage ─────────────────────────────────────────────────────────
+    // Members cannot triage.
+    let r = client
+        .patch(format!("{base}/requests/{req_id}"))
+        .bearer_auth(&b_access)
+        .json(&serde_json::json!({ "status": "accepted" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "members cannot triage");
+
+    let r = client
+        .get(format!("{base}/requests/{req_id}"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    let before: serde_json::Value = r.json().await.unwrap();
+    // now() is microsecond-resolution transaction start; give the clock room
+    // to advance between the two reads.
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Admin: pending -> accepted, with B assigned.
+    let r = client
+        .patch(format!("{base}/requests/{req_id}"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "status": "accepted", "assignee_id": b_id.to_string() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let acc: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(acc["status"], "accepted");
+    assert_eq!(acc["assignee_id"], b_id.to_string());
+    assert_eq!(
+        acc["assignee_name"], "It B",
+        "assignee name is joined for the card"
+    );
+    assert_ne!(
+        acc["updated_at"], before["updated_at"],
+        "updated_at advances on triage"
+    );
+
+    // Audit: request.triaged with the admin as actor and from/to in meta.
+    let (actor_id, meta): (Option<Uuid>, serde_json::Value) = sqlx::query_as(
+        "SELECT actor_id, meta FROM audit_events
+         WHERE action = 'request.triaged' AND target_id = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(&req_id)
+    .fetch_one(&pool)
+    .await
+    .expect("audit request.triaged row");
+    assert_eq!(actor_id, Some(admin_id), "the admin actor is recorded");
+    assert_eq!(meta["from"], "pending");
+    assert_eq!(meta["to"], "accepted");
+
+    // The requester got a bell row for the create AND the triage.
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM notifications
+         WHERE user_id = $1 AND kind = 'request_update'",
+    )
+    .bind(a_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        n >= 2,
+        "create + triage each notify the requester (got {n})"
+    );
+
+    // The bell rows link to the card (the web jumps to the board from it):
+    // the newest request_update row points at this request.
+    let (notif_request_id,): (Option<String>,) = sqlx::query_as(
+        "SELECT request_id FROM notifications
+         WHERE user_id = $1 AND kind = 'request_update'
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(a_id)
+    .fetch_one(&pool)
+    .await
+    .expect("newest bell row exists");
+    assert_eq!(
+        notif_request_id,
+        Some(req_id.clone()),
+        "the newest bell row links to the updated card"
+    );
+
+    // ── terminal states ──────────────────────────────────────────────────────
+    // accepted -> done stamps closed_at and stores the reason.
+    let r = client
+        .patch(format!("{base}/requests/{req_id}"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "status": "done", "close_reason": "shipped" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let done: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(done["status"], "done");
+    assert!(
+        done["closed_at"].is_string(),
+        "closed_at is stamped on done"
+    );
+    assert_eq!(done["close_reason"], "shipped");
+
+    // Leaving a terminal state is impossible.
+    let r = client
+        .patch(format!("{base}/requests/{req_id}"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "status": "accepted" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "done is terminal");
+    let err: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        err["error"].as_str().unwrap().contains("terminal"),
+        "the 409 explains why: {err}"
+    );
+
+    // ── live WS event (user lane) ────────────────────────────────────────────
+    // A connects, the admin moves one of A's other open requests, and A
+    // receives the request_update frame — the same event as the bell row
+    // (the frame carries the notification id).
+    let mut a_ws = ws_connect(&base, Some(&a_access)).await.expect("A's ws");
+    let target = a_open[1].clone(); // one of A's other pending requests
+    let r = client
+        .patch(format!("{base}/requests/{target}"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "status": "in_progress" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let frame = ws_recv_typed(&mut a_ws, &["request_update"])
+        .await
+        .expect("A receives the live request_update frame");
+    assert_eq!(frame["body"]["id"], target);
+    assert_eq!(frame["body"]["status"], "in_progress");
+    assert_eq!(frame["body"]["requester_id"], a_id.to_string());
+    assert!(
+        frame["body"]["notification_id"].is_i64(),
+        "the frame carries the bell row id"
+    );
+
+    // ── digest section (pure fn, called directly) ────────────────────────────
+    let now = chrono::Utc::now();
+    let (subject, body) = deck_server::digest::build_digest(
+        "It A",
+        &[],
+        &[
+            deck_server::digest::DigestRequest {
+                kind: "feature".into(),
+                votes: 1,
+                title: "Dark mode".into(),
+                body: "The UI is very bright.".into(),
+                created_at: now,
+            },
+            deck_server::digest::DigestRequest {
+                kind: "bug".into(),
+                votes: 3,
+                title: "Crash on export".into(),
+                body: String::new(),
+                created_at: now,
+            },
+        ],
+    );
+    assert_eq!(subject, "0 new notifications on Deck");
+    assert!(body.contains("Feature requests (top open by upvotes):"));
+    let idx_bug = body.find("Crash on export").expect("bug listed");
+    let idx_dark = body.find("Dark mode").expect("feature listed");
+    assert!(idx_bug < idx_dark, "higher-voted request ranks first");
+    assert!(body.contains("- [3] Crash on export (#bug)"));
+    assert!(body.contains("- [1] Dark mode — The UI is very bright. (#feature)"));
+}

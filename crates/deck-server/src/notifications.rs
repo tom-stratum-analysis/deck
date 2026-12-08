@@ -96,6 +96,21 @@ pub fn is_dnd_now(start: Option<&str>, end: Option<&str>, now: &DateTime<Local>)
     window_active(s, e, now_min)
 }
 
+/// Combined DND check for one user (C8a): the manual override
+/// (`dnd_override_until > now_utc`) OR the daily window, evaluated at the
+/// given instants. Same rule `route_message_notifications` applies — factored
+/// out so the request-queue notifications honor exactly the same silence.
+pub fn in_dnd(
+    override_until: Option<DateTime<Utc>>,
+    daily_start: Option<&str>,
+    daily_end: Option<&str>,
+    now_utc: &DateTime<Utc>,
+    now_local: &DateTime<Local>,
+) -> bool {
+    override_until.map(|u| u > *now_utc).unwrap_or(false)
+        || is_dnd_now(daily_start, daily_end, now_local)
+}
+
 /// Compute and insert notification rows for a message just inserted into
 /// `channel_id` inside `tx` (same transaction — the rows reference the
 /// message and roll back with it).
@@ -205,13 +220,16 @@ type DndSettings = (Option<DateTime<Utc>>, Option<String>, Option<String>);
 /// One `user_settings` row: (user_id, dnd_override_until, start, end).
 type MemberSettingsRow = (Uuid, Option<DateTime<Utc>>, Option<String>, Option<String>);
 /// One notification inbox row (see the SELECT in `list_notifications`).
+/// C8a: `message_id` and the preview source are nullable — a
+/// 'request_update' row points at a REQUEST, not a message.
 type NotificationRow = (
     i64,
     String,
     Uuid,
     String,
-    String,
-    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
     String,
     DateTime<Utc>,
     Option<DateTime<Utc>>,
@@ -236,7 +254,12 @@ pub struct NotificationJson {
     pub kind: String,
     pub channel_id: Uuid,
     pub channel_name: String,
-    pub message_id: String,
+    /// NULL for 'request_update' rows (they point at a request, not a
+    /// message) — the web client links those to the requests board.
+    pub message_id: Option<String>,
+    /// Set only for 'request_update' rows: the request card the bell
+    /// entry links to.
+    pub request_id: Option<String>,
     pub preview: String,
     pub sender_display_name: String,
     pub created_at: DateTime<Utc>,
@@ -260,13 +283,17 @@ pub async fn list_notifications(
         }
     };
     let limit = params.limit.unwrap_or(50).clamp(1, 100);
+    // C8a: LEFT JOIN the message — 'request_update' rows have no message
+    // (they anchor the bell entry to the #feature-requests channel only),
+    // so a strict JOIN would silently drop them from the inbox. The
+    // preview falls back to a fixed line and the sender to 'Deck'.
     let rows: Vec<NotificationRow> = sqlx::query_as(
-        "SELECT n.id, n.kind, n.channel_id, c.name, n.message_id, m.body,
-                u.display_name, n.created_at, n.read_at
+        "SELECT n.id, n.kind, n.channel_id, c.name, n.request_id, n.message_id, m.body,
+                COALESCE(u.display_name, 'Deck'), n.created_at, n.read_at
          FROM notifications n
-         JOIN messages m ON m.id = n.message_id
+         LEFT JOIN messages m ON m.id = n.message_id
          JOIN channels c ON c.id = n.channel_id
-         JOIN users u ON u.id = m.user_id
+         LEFT JOIN users u ON u.id = m.user_id
          WHERE n.user_id = $1
            AND ($2 = 'all'
                 OR ($2 = 'true' AND n.read_at IS NULL)
@@ -287,16 +314,24 @@ pub async fn list_notifications(
     .await?;
     let items: Vec<NotificationJson> = rows
         .into_iter()
-        .map(|r| NotificationJson {
-            id: r.0,
-            kind: r.1,
-            channel_id: r.2,
-            channel_name: r.3,
-            message_id: r.4,
-            preview: truncate_preview(&r.5, PREVIEW_CHARS),
-            sender_display_name: r.6,
-            created_at: r.7,
-            read_at: r.8,
+        .map(|r| {
+            // No message -> the request-queue line (C8a).
+            let preview = match &r.6 {
+                Some(body) => truncate_preview(body, PREVIEW_CHARS),
+                None => "Your request was updated".to_string(),
+            };
+            NotificationJson {
+                id: r.0,
+                kind: r.1,
+                channel_id: r.2,
+                channel_name: r.3,
+                message_id: r.5,
+                request_id: r.4,
+                preview,
+                sender_display_name: r.7,
+                created_at: r.8,
+                read_at: r.9,
+            }
         })
         .collect();
     Ok(Json(serde_json::json!({

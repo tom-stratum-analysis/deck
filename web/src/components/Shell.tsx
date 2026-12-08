@@ -14,9 +14,11 @@ import { DeckSocket, type WsPhase } from "../ws/client";
 import { AdminConsole } from "./AdminConsole";
 import { ChannelView } from "./ChannelView";
 import { NotificationBell } from "./NotificationBell";
+import { RequestsBoard } from "./RequestsBoard";
 import { SettingsModal } from "./SettingsModal";
-import { Sidebar } from "./Sidebar";
+import { Sidebar, type MainView } from "./Sidebar";
 import { TopBar } from "./TopBar";
+import { GearIcon, LightbulbIcon } from "./icons";
 
 /** Live-frame + gap + C4 ephemeral handler registered per open channel. */
 export interface ChannelHandler {
@@ -51,8 +53,13 @@ export function Shell() {
   const [presence, setPresence] = useState<ReadonlyMap<string, string[]>>(new Map());
   // C4: per-channel typing users (ephemeral; decays after 3 s of silence).
   const [typing, setTyping] = useState<ReadonlyMap<string, string[]>>(new Map());
-  // C6: which main pane is showing (channels | admin console).
-  const [view, setView] = useState<"channels" | "admin">("channels");
+  // C6/C8a: which main pane is showing (channels | admin | requests board).
+  const [view, setView] = useState<MainView>("channels");
+  // C8a: bell deep link -> the request card to scroll to + highlight.
+  const [requestFocus, setRequestFocus] = useState<string | null>(null);
+  // C8a: bumped on every user-lane `request_update` frame; the board
+  // (when mounted) refetches from the server on each bump.
+  const [requestRefresh, setRequestRefresh] = useState(0);
   // C6: recent notifications for the bell (newest first) + live unread total.
   const [notifItems, setNotifItems] = useState<NotificationItem[]>([]);
   const [notifUnread, setNotifUnread] = useState(0);
@@ -71,6 +78,9 @@ export function Shell() {
   /** C6: mirror of the channel list, for the socket's notification labels. */
   const channelsRef = useRef<Channel[]>(channels);
   channelsRef.current = channels;
+  /** C8a: mirror of the bell panel's open state for the socket callback. */
+  const bellOpenRef = useRef(bellOpen);
+  bellOpenRef.current = bellOpen;
   /** Typing timestamps (channel -> user -> last-seen ms) for 3 s decay. */
   const typingTimesRef = useRef<Map<string, Map<string, number>>>(new Map());
   /** Mark-read coalescing: newest seq per channel, flushed as one POST batch. */
@@ -246,6 +256,8 @@ export function Shell() {
             channel_id: b.channel_id,
             channel_name: ch?.name ?? "—",
             message_id: b.message_id,
+            // C8a: message-derived rows never link to a request card.
+            request_id: null,
             preview: b.preview,
             sender_display_name: b.sender_display_name,
             created_at: new Date(env.ts_ms ?? Date.now()).toISOString(),
@@ -253,6 +265,26 @@ export function Shell() {
           };
           setNotifItems((prev) => [item, ...prev].slice(0, 50));
           setNotifUnread((n) => n + 1);
+        },
+        // C8a: one of the user's requests was created/triaged (user-lane,
+        // seq-less). The server already inserted the 'request_update' bell
+        // row, so: bump the badge, resync the panel if it's open, and bump
+        // the board's refresh key (it refetches; the frame carries no card
+        // payload, so the server stays the source of truth).
+        onRequestUpdate: () => {
+          setRequestRefresh((k) => k + 1);
+          setNotifUnread((n) => n + 1);
+          if (bellOpenRef.current) {
+            void api
+              .listNotifications({ limit: 50 })
+              .then((r) => {
+                setNotifItems(r.items);
+                setNotifUnread(r.unread_total);
+              })
+              .catch(() => {
+                // non-fatal: the panel re-syncs on its next open
+              });
+          }
         },
         onRateLimited: () => setRateLimited(true),
         onUnauthenticated: () => {
@@ -350,9 +382,10 @@ export function Shell() {
     [queueRead],
   );
 
-  // C6: switch main pane; returning to channels opens one if none is active.
+  // C6/C8a: switch main pane; returning to channels opens one if none is
+  // active. (Requests needs no special handling — the board loads itself.)
   const handleView = useCallback(
-    (v: "channels" | "admin") => {
+    (v: MainView) => {
       setView(v);
       setBellOpen(false);
       if (v === "channels" && activeIdRef.current === null && channelsRef.current.length > 0) {
@@ -386,6 +419,7 @@ export function Shell() {
   // C6: open a notification — mark read, navigate, and jump to the message.
   // The ?focus= query param drives ChannelView on (re)mount (a different
   // channel); the focusRequest prop drives the already-open channel.
+  // C8a: 'request_update' rows deep-link to the board's card instead.
   const openNotification = useCallback(
     (n: NotificationItem) => {
       setBellOpen(false);
@@ -403,12 +437,21 @@ export function Shell() {
             // non-fatal: the item simply keeps its dot
           });
       }
+      if (n.kind === "request_update") {
+        // The board scrolls to + highlights the card once it has loaded.
+        setView("requests");
+        if (n.request_id) setRequestFocus(n.request_id);
+        return;
+      }
       setView("channels");
+      // 'request_update' already returned above, so the remaining kinds
+      // (mention/here/all) always carry a message id.
+      const messageId = n.message_id ?? "";
       const url = new URL(window.location.href);
-      url.searchParams.set("focus", n.message_id);
+      url.searchParams.set("focus", messageId);
       window.history.pushState(null, "", url.pathname + url.search);
       if (activeIdRef.current !== n.channel_id) selectChannel(n.channel_id);
-      setFocusRequest({ messageId: n.message_id, nonce: Date.now() });
+      setFocusRequest({ messageId, nonce: Date.now() });
     },
     [api, selectChannel],
   );
@@ -462,6 +505,61 @@ export function Shell() {
       <main className="flex min-w-0 flex-1 flex-col bg-shell-900">
         {view === "admin" && user?.role === "admin" ? (
           <AdminConsole />
+        ) : view === "requests" ? (
+          <>
+            {/* C8a: the board's own slim header — the channel TopBar's
+             * per-channel menu (notify level, leave) has no meaning here,
+             * but the live badge + bell + settings stay (notifications
+             * still arrive while the board is open). */}
+            <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-shell-600/30 bg-shell-900 px-4">
+              <LightbulbIcon className="h-4.5 w-4.5 shrink-0 text-brand-300" />
+              <h1 className="text-[15px] font-semibold tracking-wide text-ink-100">Requests</h1>
+              <div className="ml-auto flex shrink-0 items-center gap-2.5">
+                <span
+                  className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium tracking-wide ${
+                    wsPhase === "open" || wsPhase === "resuming"
+                      ? "border-brand-500/30 bg-brand-900/40 text-brand-300"
+                      : "border-warn-400/30 bg-warn-400/10 text-warn-300"
+                  }`}
+                  title={
+                    wsPhase === "open" || wsPhase === "resuming"
+                      ? "Connected to the realtime gateway"
+                      : "Reconnecting to the gateway"
+                  }
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      wsPhase === "open" || wsPhase === "resuming"
+                        ? "bg-brand-400"
+                        : "animate-pulse bg-warn-400"
+                    }`}
+                  />
+                  {wsPhase === "open" || wsPhase === "resuming" ? "live" : "reconnecting"}
+                </span>
+                <NotificationBell
+                  items={notifItems}
+                  unread={notifUnread}
+                  open={bellOpen}
+                  onToggle={() => setBellOpen((o) => !o)}
+                  onOpenItem={openNotification}
+                  onMarkAllRead={markAllRead}
+                />
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  title="Settings"
+                  className="rounded-md p-2 text-ink-500 transition-colors hover:bg-shell-750 hover:text-ink-300"
+                >
+                  <GearIcon className="h-5 w-5" />
+                </button>
+              </div>
+            </header>
+            <RequestsBoard
+              focusId={requestFocus}
+              onFocusConsumed={() => setRequestFocus(null)}
+              refreshKey={requestRefresh}
+            />
+          </>
         ) : activeChannel ? (
           <>
             <TopBar

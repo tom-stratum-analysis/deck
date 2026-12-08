@@ -3,7 +3,7 @@
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use serde::Serialize;
 use sqlx::PgPool;
@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::{
     admin, admin_audit, auth_api, files_api, hub::Hub, ldap, messages, metrics::Metrics,
-    notifications, oidc, scim, sessions::Sessions, sso, static_srv, ws,
+    notifications, oidc, requests, scim, sessions::Sessions, sso, static_srv, ws,
 };
 
 /// Shared application state, passed to every handler via axum State.
@@ -168,6 +168,18 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             )
             .route("/me/password", post(admin::change_password))
             .route("/users", get(auth_api::list_users))
+            // C8a: feature/bug request queue (the visible backlog board).
+            // Reads are open to every member; PATCH is admin-only inside
+            // the handler (triage). The vote toggle is per-user.
+            .route(
+                "/requests",
+                get(requests::list_requests).post(requests::create_request),
+            )
+            .route(
+                "/requests/{id}",
+                get(requests::get_request).patch(requests::triage_request),
+            )
+            .route("/requests/{id}/vote", patch(requests::vote_request))
             .route(
                 "/channels",
                 get(messages::list_channels).post(messages::create_channel),

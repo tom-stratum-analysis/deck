@@ -145,6 +145,38 @@ pub async fn ensure_general_channel(pool: &PgPool) -> Result<Uuid, ApiError> {
     Ok(id)
 }
 
+/// Ensure the company-wide 'feature-requests' channel exists and return
+/// its id (C8a: the home of the visible backlog board; new members
+/// auto-join it alongside 'general'). Same advisory-lock pattern as
+/// `ensure_general_channel`.
+pub async fn ensure_feature_requests_channel(pool: &PgPool) -> Result<Uuid, ApiError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('deck:feature-requests-channel'))")
+        .execute(&mut *tx)
+        .await?;
+    let existing: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM channels WHERE team_id IS NULL AND name = 'feature-requests'",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let id = match existing {
+        Some(id) => id,
+        None => {
+            let id: Uuid = sqlx::query_scalar(
+                "INSERT INTO channels (name, is_private, topic, team_id)
+                 VALUES ('feature-requests', false,
+                         'Feature and bug requests — the backlog board lives here', NULL)
+                 RETURNING id",
+            )
+            .fetch_one(&mut *tx)
+            .await?;
+            id
+        }
+    };
+    tx.commit().await?;
+    Ok(id)
+}
+
 /// POST /auth/register — self-registration, gated by company settings (C6).
 pub async fn register(
     State(state): State<AppState>,
@@ -206,6 +238,15 @@ pub async fn register(
     let general = ensure_general_channel(&state.pool).await?;
     sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2)")
         .bind(general)
+        .bind(user_id)
+        .execute(&state.pool)
+        .await?;
+    // C8a: auto-join the 'feature-requests' channel too (the visible
+    // backlog board's home). Deployed databases get existing users via
+    // the backfill in migration 0011.
+    let feature_requests = ensure_feature_requests_channel(&state.pool).await?;
+    sqlx::query("INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2)")
+        .bind(feature_requests)
         .bind(user_id)
         .execute(&state.pool)
         .await?;

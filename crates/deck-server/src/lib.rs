@@ -26,6 +26,7 @@ pub mod messages;
 pub mod metrics;
 pub mod notifications;
 pub mod oidc;
+pub mod requests;
 pub mod retention;
 pub mod scim;
 pub mod sessions;

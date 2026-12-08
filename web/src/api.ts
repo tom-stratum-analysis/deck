@@ -11,6 +11,10 @@ import type {
   NotificationList,
   NotifyLevel,
   ReactionResult,
+  RequestItem,
+  RequestPage,
+  RequestStatus,
+  RequestVoteResult,
   SsoMethods,
   ThreadPage,
   TokenPair,
@@ -421,6 +425,49 @@ export class Api {
   /** C6: leave a channel (204). Company-wide channels are 409. */
   async leaveChannel(channelId: string): Promise<void> {
     await this.requestVoid(`/channels/${channelId}/leave`, { method: "POST" });
+  }
+
+  // ── C8a: feature/bug request queue ───────────────────────────────────────
+
+  /**
+   * C8a: the visible backlog (any member). One call, newest first — the
+   * board's columns and chips filter client-side — so `params` is usually
+   * just the `limit` (server-capped at 200).
+   */
+  async listRequests(
+    params: { status?: string; kind?: string; limit?: number; before_id?: string } = {},
+  ): Promise<RequestPage> {
+    const q = new URLSearchParams();
+    if (params.status) q.set("status", params.status);
+    if (params.kind) q.set("kind", params.kind);
+    if (params.limit !== undefined) q.set("limit", String(params.limit));
+    if (params.before_id) q.set("before_id", params.before_id);
+    const qs = q.toString();
+    return this.request<RequestPage>(`/requests${qs ? `?${qs}` : ""}`);
+  }
+
+  /** C8a: a member files a request (400 invalid, 409 at the 5-open cap). */
+  async createRequest(body: { title: string; body?: string; kind?: string }): Promise<RequestItem> {
+    return this.request<RequestItem>("/requests", { method: "POST", json: body });
+  }
+
+  /** C8a: one request (404 unknown). */
+  async getRequest(id: string): Promise<RequestItem> {
+    return this.request<RequestItem>(`/requests/${id}`);
+  }
+
+  /** C8a: toggle the caller's single upvote (one vote per user). */
+  async toggleRequestVote(id: string): Promise<RequestVoteResult> {
+    return this.request<RequestVoteResult>(`/requests/${id}/vote`, { method: "PATCH" });
+  }
+
+  /** C8a: admin triage — status transition + optional assignee/close reason.
+   * 409 once the request is terminal (done/declined can't be moved). */
+  async triageRequest(
+    id: string,
+    body: { status: RequestStatus; assignee_id?: string | null; close_reason?: string | null },
+  ): Promise<RequestItem> {
+    return this.request<RequestItem>(`/requests/${id}`, { method: "PATCH", json: body });
   }
 
   // ── C6: admin console (admin-role-gated server-side) ───────────────────

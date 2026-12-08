@@ -27,6 +27,9 @@ export interface DeckSocketCallbacks {
   onReaction?: (env: WsFrame) => void;
   /** C6 ephemeral (user-lane, seq-less): a new notification for this user. */
   onNotification?: (env: WsFrame) => void;
+  /** C8a ephemeral (user-lane, seq-less): one of the user's requests was
+   * created/triaged — the board + the bell patch from the frame. */
+  onRequestUpdate?: (env: WsFrame) => void;
   /** Server protocol error frame (the connection continues). */
   onProtocolError?: (message: string) => void;
   /** Server closed us with 4401 (bad/revoked token): rotate + reconnect. */
@@ -203,6 +206,19 @@ export class DeckSocket {
           type: "ephemeral",
           channelId: env.channel_id,
           kind: "notification",
+        });
+        break;
+      }
+      // C8a: user-lane request-queue event — same contract as
+      // 'notification' (no-op for the machine), but its own callback: the
+      // Shell patches the board and the bell from the frame.
+      case "request_update": {
+        if (!env.channel_id) break;
+        this.opts.callbacks.onRequestUpdate?.(env);
+        this.emit({
+          type: "ephemeral",
+          channelId: env.channel_id,
+          kind: "request_update",
         });
         break;
       }

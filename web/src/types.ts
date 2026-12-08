@@ -125,13 +125,17 @@ export interface SsoMethods {
 
 // ── C6: notifications + settings + admin ──────────────────────────────────
 
-/** C6: one notification row targeting this user (mention/here/all). */
+/** C6: one notification row targeting this user (mention/here/all).
+ * C8a: `request_update` rows point at a request, not a message. */
 export interface NotificationItem {
   id: number;
-  kind: "mention" | "here" | "all";
+  kind: "mention" | "here" | "all" | "request_update";
   channel_id: string;
   channel_name: string;
-  message_id: string;
+  /** NULL for 'request_update' rows. */
+  message_id: string | null;
+  /** Set only for 'request_update' rows: the card the row links to. */
+  request_id: string | null;
   preview: string;
   sender_display_name: string;
   created_at: string;
@@ -213,6 +217,59 @@ export interface AuditPage {
   items: AuditEvent[];
   /** Keyset cursor for the next (older) page. null = no more. */
   next_before_id: number | null;
+}
+
+// ── C8a: feature/bug request queue ─────────────────────────────────────────
+
+/** The closed kind vocabulary (server CHECK). */
+export type RequestKind = "feature" | "bug" | "question";
+/** The board's five statuses, in board order; the last two are terminal. */
+export type RequestStatus = "pending" | "accepted" | "in_progress" | "done" | "declined";
+
+/** C8a: one backlog row as returned by /requests (list or detail). */
+export interface RequestItem {
+  id: string;
+  title: string;
+  body: string;
+  kind: RequestKind;
+  status: RequestStatus;
+  assignee_id: string | null;
+  assignee_name: string | null;
+  /** Requester's email — internal directory data, shown on the card. */
+  requester_email: string | null;
+  created_at: string;
+  updated_at: string;
+  closed_at: string | null;
+  close_reason: string | null;
+  vote_count: number;
+  /** Whether the bearer user has the single upvote on this request. */
+  viewer_voted: boolean;
+}
+
+/** C8a: one board page (newest first; the board filters client-side). */
+export interface RequestPage {
+  items: RequestItem[];
+  /** Keyset cursor for the next (older) page. null = no more. */
+  next_before_id: string | null;
+}
+
+/** C8a: the toggle result (PATCH /requests/:id/vote). */
+export interface RequestVoteResult {
+  voted: boolean;
+  vote_count: number;
+}
+
+/** C8a: user-lane request-queue event body (bell row + live board patch). */
+export interface RequestUpdateBody {
+  kind: "request_update";
+  /** The request id the event is about. */
+  id: string;
+  /** The new status (the only thing that changes the card). */
+  status: RequestStatus;
+  requester_id: string;
+  /** The bell row this event inserted (the client marks it read from the
+   * frame alone when the user opens it). */
+  notification_id: number;
 }
 
 /**

@@ -41,7 +41,13 @@ export type Event =
   // machine handles via the join/resume path above.
   // C6: 'notification' joins the set — the user-lane notification event is
   // user-scoped ephemeral (seq = 0) with the same no-op contract.
-  | { type: "ephemeral"; channelId: string; kind: "typing" | "presence" | "reaction" | "notification" };
+  // C8a: 'request_update' is another user-lane ephemeral (the request
+  // board's live event) with the identical no-op contract.
+  | {
+      type: "ephemeral";
+      channelId: string;
+      kind: "typing" | "presence" | "reaction" | "notification" | "request_update";
+    };
 
 export type ClientFrame =
   | { type: "join"; channel_id: string }

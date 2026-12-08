@@ -71,6 +71,10 @@ impl AuditAction {
     pub const SETTINGS_CHANGED: Self = Self("admin.settings_changed");
     /// Written by the retention sweep after each non-empty purge.
     pub const RETENTION_PURGED: Self = Self("retention.purged");
+    /// C8a: a request was filed into the visible backlog board.
+    pub const REQUEST_CREATED: Self = Self("request.created");
+    /// C8a: an admin triaged a request (status / assignee / close).
+    pub const REQUEST_TRIAGED: Self = Self("request.triaged");
 
     pub const fn as_str(self) -> &'static str {
         self.0
@@ -97,6 +101,8 @@ pub const ALL_ACTIONS: &[AuditAction] = &[
     AuditAction::CHANNEL_CREATED,
     AuditAction::SETTINGS_CHANGED,
     AuditAction::RETENTION_PURGED,
+    AuditAction::REQUEST_CREATED,
+    AuditAction::REQUEST_TRIAGED,
 ];
 
 /// One audit event (the row shape of `audit_events`).

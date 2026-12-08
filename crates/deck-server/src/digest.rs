@@ -1,5 +1,7 @@
 //! Bundled email digest (C6): one plain-text mail per user per hour,
 //! listing that user's unread notifications since the last digest.
+//! C8a: the same mail also carries a company-wide 'Feature requests'
+//! section — the top open requests on the backlog board by upvotes.
 //!
 //! Deliberate simplifications (single node, per PLAN §6):
 //! - The job is ONE tokio task with a fixed 3600 s interval, first run 60 s
@@ -9,6 +11,8 @@
 //!   backlog forever.
 //! - "Since the last digest" is tracked by `user_settings.last_digest_sent_at`
 //!   (migration 0008); users with no row start at the Unix epoch.
+//! - A mail is still sent only when the user has unread notifications
+//!   (C6 behavior); the requests section rides along in that same mail.
 
 use std::time::Duration;
 
@@ -19,13 +23,40 @@ use lettre::transport::smtp::AsyncSmtpTransport;
 use lettre::{Address, AsyncTransport, Tokio1Executor};
 use sqlx::PgPool;
 
+/// One OPEN (non-terminal) request for the digest's 'Feature requests'
+/// section (C8a). The fetch is company-wide (one backlog for everyone);
+/// the ranking (top 5 by votes, tie: newest created first) happens in
+/// [`build_digest`] so the tie-break rule is unit-testable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DigestRequest {
+    pub kind: String,
+    pub votes: i64,
+    pub title: String,
+    pub body: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// The digest shows at most this many requests.
+pub const DIGEST_TOP_REQUESTS: usize = 5;
+/// One line of request body, truncated to this many chars.
+pub const DIGEST_REQUEST_BODY_CHARS: usize = 120;
+
+/// First line only, truncated to `max` CHARS (char-safe, no byte splits).
+fn truncate_request_body(s: &str, max: usize) -> String {
+    s.lines().next().unwrap_or("").chars().take(max).collect()
+}
+
 /// Build the plain-text digest. Pure and unit-tested.
 ///
-/// `items` are `(channel_name, preview, created_at)` in send order. Returns
-/// `(subject, body_text)`.
+/// `items` are `(channel_name, preview, created_at)` in send order;
+/// `requests` are the open backlog requests (any order — this function
+/// ranks them: top [`DIGEST_TOP_REQUESTS`] by votes desc, tie: newer
+/// created_at first; the section is omitted when the slice is empty).
+/// Returns `(subject, body_text)`.
 pub fn build_digest(
     display_name: &str,
     items: &[(String, String, DateTime<Utc>)],
+    requests: &[DigestRequest],
 ) -> (String, String) {
     let n = items.len();
     let plural = if n == 1 { "" } else { "s" };
@@ -39,6 +70,29 @@ pub fn build_digest(
             "- {channel} - {preview} ({})\n",
             when.format("%Y-%m-%d %H:%M UTC")
         ));
+    }
+    // C8a: the backlog highlights. Ranked here (pure) — votes desc, then
+    // newer first on ties — and capped at the top five.
+    if !requests.is_empty() {
+        let mut ranked: Vec<&DigestRequest> = requests.iter().collect();
+        ranked.sort_by(|a, b| {
+            b.votes
+                .cmp(&a.votes)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        ranked.truncate(DIGEST_TOP_REQUESTS);
+        body.push_str("\nFeature requests (top open by upvotes):\n");
+        for r in ranked {
+            let mut line = format!("- [{}] {}", r.votes, r.title);
+            let preview = truncate_request_body(&r.body, DIGEST_REQUEST_BODY_CHARS);
+            if !preview.is_empty() {
+                line.push_str(" — ");
+                line.push_str(&preview);
+            }
+            line.push_str(&format!(" (#{})", r.kind));
+            body.push_str(&line);
+            body.push('\n');
+        }
     }
     body.push_str("\n- Deck\n");
     (subject, body)
@@ -116,6 +170,35 @@ async fn run_digest(pool: &PgPool, smtp_url: &str, smtp_from: &str) {
     if recipients.is_empty() {
         return;
     }
+    // C8a: open backlog requests for the 'Feature requests' section.
+    // Company-wide — one fetch serves every recipient; ranking and the
+    // top-5 cap live in build_digest (pure, unit-tested).
+    let top_requests: Vec<DigestRequest> = match sqlx::query_as(
+        "SELECT r.kind,
+                (SELECT count(*) FROM request_votes v WHERE v.request_id = r.id),
+                r.title, r.body, r.created_at
+         FROM requests r
+         WHERE r.status IN ('pending', 'accepted', 'in_progress')
+         LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .map(|(kind, votes, title, body, created_at)| DigestRequest {
+                kind,
+                votes,
+                title,
+                body,
+                created_at,
+            })
+            .collect(),
+        Err(e) => {
+            eprintln!("digest: cannot read open requests: {e}");
+            Vec::new()
+        }
+    };
     let transport = match AsyncSmtpTransport::<Tokio1Executor>::from_url(smtp_url) {
         Ok(b) => b.build::<Tokio1Executor>(),
         Err(e) => {
@@ -152,7 +235,7 @@ async fn run_digest(pool: &PgPool, smtp_url: &str, smtp_from: &str) {
         if items.is_empty() {
             continue; // nothing to say — no empty mail, no cursor move
         }
-        let (subject, body) = build_digest(&display_name, &items);
+        let (subject, body) = build_digest(&display_name, &items, &top_requests);
         let mail = match build_mail(smtp_from, &email, &subject, &body) {
             Ok(m) => m,
             Err(e) => {
@@ -196,7 +279,7 @@ mod tests {
             ("general".to_string(), "hello team".to_string(), at(14, 0)),
             ("random".to_string(), "lunch?".to_string(), at(15, 5)),
         ];
-        let (subject, body) = build_digest("Alice", &items);
+        let (subject, body) = build_digest("Alice", &items, &[]);
         assert_eq!(subject, "2 new notifications on Deck");
         assert!(body.starts_with("Hi Alice,\n"));
         assert!(body.contains("You have 2 new notifications since the last digest."));
@@ -206,20 +289,106 @@ mod tests {
         );
         assert!(body.contains("- random - lunch? (2026-12-08 15:05 UTC)"));
         assert!(body.trim_end().ends_with("- Deck"));
+        // No requests -> no Feature requests section.
+        assert!(!body.contains("Feature requests"));
     }
 
     #[test]
     fn digest_singular_subject() {
         let items = vec![("general".to_string(), "hi".to_string(), at(9, 30))];
-        let (subject, _) = build_digest("Bob", &items);
+        let (subject, _) = build_digest("Bob", &items, &[]);
         assert_eq!(subject, "1 new notification on Deck");
     }
 
     #[test]
     fn digest_zero_items_still_well_formed() {
-        let (subject, body) = build_digest("Chen", &[]);
+        let (subject, body) = build_digest("Chen", &[], &[]);
         assert_eq!(subject, "0 new notifications on Deck");
         assert!(body.contains("You have 0 new notifications"));
+    }
+
+    fn req(kind: &str, votes: i64, title: &str, body: &str, t: DateTime<Utc>) -> DigestRequest {
+        DigestRequest {
+            kind: kind.to_string(),
+            votes,
+            title: title.to_string(),
+            body: body.to_string(),
+            created_at: t,
+        }
+    }
+
+    #[test]
+    fn digest_requests_top5_ranking_and_tiebreak() {
+        // 7 requests: only the top 5 by votes may appear.
+        let requests = vec![
+            req("feature", 3, "Third", "", at(10, 3)),
+            req("bug", 9, "Ninth", "", at(10, 9)),
+            req("question", 5, "Fifth", "", at(10, 5)),
+            req("feature", 1, "First", "", at(10, 1)),
+            req("bug", 7, "Seventh", "", at(10, 7)),
+            req("feature", 2, "Second", "", at(10, 2)),
+            req("question", 4, "Fourth", "", at(10, 4)),
+        ];
+        let (_, body) = build_digest("Dana", &[], &requests);
+        assert!(body.contains("Feature requests (top open by upvotes):"));
+        // Exactly the top five, in order.
+        assert!(body.contains("- [9] Ninth (#bug)"));
+        assert!(body.contains("- [7] Seventh (#bug)"));
+        assert!(body.contains("- [5] Fifth (#question)"));
+        assert!(body.contains("- [4] Fourth (#question)"));
+        assert!(body.contains("- [3] Third (#feature)"));
+        // The two cut off must not appear.
+        assert!(!body.contains("Second"));
+        assert!(!body.contains("First"));
+        // Ranking order is strict: the first line must be the top-voted.
+        let section: Vec<&str> = body
+            .lines()
+            .skip_while(|l| !l.starts_with("Feature requests"))
+            .take(6)
+            .collect();
+        assert!(section[1].starts_with("- [9] Ninth"), "got: {section:?}");
+    }
+
+    #[test]
+    fn digest_requests_tie_breaks_newer_first() {
+        // Equal votes: the newer created_at ranks first.
+        let requests = vec![
+            req("feature", 4, "Older", "", at(9, 0)),
+            req("bug", 4, "Newer", "", at(12, 0)),
+        ];
+        let (_, body) = build_digest("Eve", &[], &requests);
+        let i_newer = body.find("- [4] Newer").expect("Newer line");
+        let i_older = body.find("- [4] Older").expect("Older line");
+        assert!(
+            i_newer < i_older,
+            "newer request must rank first on a vote tie\n{body}"
+        );
+    }
+
+    #[test]
+    fn digest_requests_body_truncated_to_120_chars() {
+        let long = "x".repeat(300);
+        let requests = vec![req(
+            "feature",
+            1,
+            "Title",
+            &format!("{long}\nsecond line"),
+            at(8, 0),
+        )];
+        let (_, body) = build_digest("Far", &[], &requests);
+        assert!(
+            body.contains(&format!("- [1] Title — {} (#feature)", "x".repeat(120))),
+            "body must be the first line truncated to 120 chars\n{body}"
+        );
+        // The second line must not leak in.
+        assert!(!body.contains("second line"));
+    }
+
+    #[test]
+    fn digest_requests_empty_body_omits_em_dash() {
+        let requests = vec![req("bug", 0, "No body here", "", at(8, 0))];
+        let (_, body) = build_digest("Gus", &[], &requests);
+        assert!(body.contains("- [0] No body here (#bug)"), "got: {body}");
     }
 
     #[test]
