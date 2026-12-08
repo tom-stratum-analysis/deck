@@ -104,10 +104,12 @@ describe("gap recovery", () => {
   });
 });
 
-describe("C4 ephemeral events (typing/presence/reaction)", () => {
+describe("C4/C6 ephemeral events (typing/presence/reaction/notification)", () => {
   // Contract: ephemeral frames carry seq = 0, are never replayed, and must
   // never advance last_seq or disturb the resume/backoff machinery.
-  const kinds = ["typing", "presence", "reaction"] as const;
+  // C6: 'notification' (user-lane) has the exact same no-op contract — the
+  // client's notification UI is driven by the WS callback, not the machine.
+  const kinds = ["typing", "presence", "reaction", "notification"] as const;
 
   it.each(kinds)(
     "%s in open phase is a state-preserving no-op",

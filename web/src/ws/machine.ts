@@ -39,7 +39,9 @@ export type Event =
   // change, no action, in every phase. A client's last-seen cursors are
   // advanced ONLY by seq-bearing frames (message/replay), which this
   // machine handles via the join/resume path above.
-  | { type: "ephemeral"; channelId: string; kind: "typing" | "presence" | "reaction" };
+  // C6: 'notification' joins the set — the user-lane notification event is
+  // user-scoped ephemeral (seq = 0) with the same no-op contract.
+  | { type: "ephemeral"; channelId: string; kind: "typing" | "presence" | "reaction" | "notification" };
 
 export type ClientFrame =
   | { type: "join"; channel_id: string }

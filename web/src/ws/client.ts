@@ -25,10 +25,14 @@ export interface DeckSocketCallbacks {
   onPresence?: (env: WsFrame) => void;
   /** C4 ephemeral (seq-less): a reaction was toggled on a message. */
   onReaction?: (env: WsFrame) => void;
+  /** C6 ephemeral (user-lane, seq-less): a new notification for this user. */
+  onNotification?: (env: WsFrame) => void;
   /** Server protocol error frame (the connection continues). */
   onProtocolError?: (message: string) => void;
   /** Server closed us with 4401 (bad/revoked token): rotate + reconnect. */
   onUnauthenticated?: () => void;
+  /** C6: server closed us with 4403 (account deactivated): stop, log out. */
+  onDisabled?: () => void;
   /** Phase changes (for the reconnect indicator). */
   onPhase?: (phase: WsPhase) => void;
 }
@@ -132,6 +136,12 @@ export class DeckSocket {
         this.opts.callbacks.onUnauthenticated?.();
         return;
       }
+      if (ev.code === 4403) {
+        // C6: account deactivated server-side — a reconnect cannot recover.
+        this.stop();
+        this.opts.callbacks.onDisabled?.();
+        return;
+      }
       this.emit({ type: "close" });
     };
   }
@@ -180,6 +190,19 @@ export class DeckSocket {
           type: "ephemeral",
           channelId: env.channel_id,
           kind: env.type as "typing" | "presence" | "reaction",
+        });
+        break;
+      }
+      // C6: user-lane notification — the ONLY seq-less frame that the
+      // client acts on (badge/panel update), but it still passes through
+      // the machine as a pure no-op (it never touches the seq machinery).
+      case "notification": {
+        if (!env.channel_id) break;
+        this.opts.callbacks.onNotification?.(env);
+        this.emit({
+          type: "ephemeral",
+          channelId: env.channel_id,
+          kind: "notification",
         });
         break;
       }

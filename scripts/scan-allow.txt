@@ -24,6 +24,17 @@ crates/deck-server/tests/db.rs email
 # or machines), used to exercise filename sanitization.
 crates/deck-server/src/files_api.rs localpath
 
+# digest.rs unit-test fixtures: example.com SMTP addresses only, no real
+# relays.
+crates/deck-server/src/digest.rs email
+
+# mentions.rs doc comments and unit-test fixtures: synthetic example.com /
+# x.io addresses only (they exist to prove email addresses never match).
+crates/deck-server/src/mentions.rs email
+
+# AdminConsole invite form: example.com placeholder in the email input.
+web/src/components/AdminConsole.tsx email
+
 # The scanner and its allowlist contain the literal patterns.
 scripts/scan.sh secret
 scripts/scan.sh network

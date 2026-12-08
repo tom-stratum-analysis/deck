@@ -1,7 +1,7 @@
 import type { Channel } from "../types";
 import { useAuth } from "../auth";
 import { Avatar } from "./Avatar";
-import { LogoMark, LogoutIcon } from "./icons";
+import { LogoMark, LogoutIcon, ShieldIcon } from "./icons";
 
 function sortChannels(channels: Channel[]): Channel[] {
   // 'general' pinned first, other company-wide channels next, then team
@@ -16,6 +16,9 @@ export function Sidebar({
   activeId,
   onSelect,
   unread,
+  isAdmin,
+  view,
+  onView,
 }: {
   channels: Channel[];
   loading: boolean;
@@ -23,6 +26,12 @@ export function Sidebar({
   onSelect: (id: string) => void;
   /** C4: per-channel unread counts (channel id -> n); 0/absent = clean. */
   unread?: ReadonlyMap<string, number>;
+  /** C6: show the Admin rail item (role === 'admin'). */
+  isAdmin?: boolean;
+  /** C6: which main view is active (channels | admin). */
+  view?: "channels" | "admin";
+  /** C6: switch the main view. */
+  onView?: (v: "channels" | "admin") => void;
 }) {
   const { user, logout } = useAuth();
 
@@ -79,6 +88,25 @@ export function Sidebar({
           );
         })}
       </nav>
+      {isAdmin && (
+        <nav className="border-t border-shell-600/30 px-2 pt-3">
+          <p className="px-2 pb-1 text-[11px] font-semibold tracking-wider text-ink-700 uppercase">
+            Workspace
+          </p>
+          <button
+            type="button"
+            onClick={() => onView?.(view === "admin" ? "channels" : "admin")}
+            className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors ${
+              view === "admin"
+                ? "bg-shell-700/70 text-ink-100"
+                : "text-ink-500 hover:bg-shell-750 hover:text-ink-300"
+            }`}
+          >
+            <ShieldIcon className={`h-3.5 w-3.5 ${view === "admin" ? "text-brand-300" : "text-ink-700"}`} />
+            <span className="font-medium">Admin</span>
+          </button>
+        </nav>
+      )}
 
       <div className="flex items-center gap-2.5 border-t border-shell-600/30 px-3 py-3">
         {user && <Avatar id={user.id} name={user.display_name} size="sm" />}

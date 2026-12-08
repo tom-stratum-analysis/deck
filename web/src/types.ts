@@ -4,6 +4,10 @@ export interface User {
   id: string;
   email: string;
   display_name: string;
+  /** C6: 'admin' unlocks the /admin console (bootstrap + invites). */
+  role: "member" | "admin";
+  /** C6: a forced password change is pending (admin invites). */
+  must_change_password: boolean;
 }
 
 export interface DirectoryUser {
@@ -107,6 +111,73 @@ export interface TokenPair {
   access_token: string;
   refresh_token: string;
   user: User;
+}
+
+// ── C6: notifications + settings + admin ──────────────────────────────────
+
+/** C6: one notification row targeting this user (mention/here/all). */
+export interface NotificationItem {
+  id: number;
+  kind: "mention" | "here" | "all";
+  channel_id: string;
+  channel_name: string;
+  message_id: string;
+  preview: string;
+  sender_display_name: string;
+  created_at: string;
+  read_at: string | null;
+}
+
+export interface NotificationList {
+  items: NotificationItem[];
+  unread_total: number;
+}
+
+/** C6: user-lane WS notification body (user-scoped ephemeral, seq 0). */
+export interface NotificationBody {
+  notification_id: number;
+  kind: "mention" | "here" | "all";
+  message_id: string;
+  channel_id: string;
+  preview: string;
+  sender_display_name: string;
+}
+
+/** C6: per-user settings. dnd times are strict HH:MM (null = off). */
+export interface UserSettings {
+  /** Manual DND override, epoch ms (null = none). */
+  dnd_override_until: number | null;
+  dnd_daily_start: string | null;
+  dnd_daily_end: string | null;
+  email_digest: boolean;
+}
+
+/** C6: per-channel notification level (channel_prefs). */
+export type NotifyLevel = "always" | "mentions" | "never";
+
+/** C6: admin user row (search + actions). */
+export interface AdminUser {
+  id: string;
+  email: string;
+  display_name: string;
+  role: "member" | "admin";
+  disabled_at: string | null;
+  must_change_password: boolean;
+  last_login_at: string | null;
+  created_at: string;
+  member_count: number;
+}
+
+export interface AdminTeam {
+  id: string;
+  name: string;
+  member_count: number;
+}
+
+export interface CompanySettings {
+  company_name: string;
+  registration_open: boolean;
+  max_upload_mb: number;
 }
 
 /**

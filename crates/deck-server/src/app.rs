@@ -10,7 +10,8 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 use crate::{
-    auth_api, files_api, hub::Hub, messages, metrics::Metrics, sessions::Sessions, static_srv, ws,
+    admin, auth_api, files_api, hub::Hub, messages, metrics::Metrics, notifications,
+    sessions::Sessions, static_srv, ws,
 };
 
 /// Shared application state, passed to every handler via axum State.
@@ -130,11 +131,32 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             .route("/auth/refresh", post(auth_api::refresh))
             .route("/auth/logout", post(auth_api::logout))
             .route("/me", get(auth_api::me))
+            // C6: notification inbox + user settings (DND, digest) +
+            // self-service password change.
+            .route("/me/notifications", get(notifications::list_notifications))
+            .route(
+                "/me/notifications/read",
+                post(notifications::mark_notifications_read),
+            )
+            .route(
+                "/me/settings",
+                get(notifications::get_settings).put(notifications::put_settings),
+            )
+            .route("/me/password", post(admin::change_password))
             .route("/users", get(auth_api::list_users))
             .route(
                 "/channels",
                 get(messages::list_channels).post(messages::create_channel),
             )
+            // C6: per-channel notification level + join/leave (channels are
+            // joinable, not auto-joined; company-wide channels cannot be
+            // left).
+            .route(
+                "/channels/{id}/notify",
+                get(notifications::get_channel_notify).put(notifications::set_channel_notify),
+            )
+            .route("/channels/{id}/join", post(messages::join_channel))
+            .route("/channels/{id}/leave", post(messages::leave_channel))
             .route(
                 "/channels/{id}/messages",
                 get(messages::get_messages).post(messages::post_message),
@@ -149,6 +171,24 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             .route(
                 "/messages/{id}/reactions",
                 post(messages::toggle_reaction).delete(messages::remove_reaction),
+            )
+            // C6: admin console — every handler re-checks role == 'admin'
+            // (403 otherwise), so the router level is not the gate.
+            .route(
+                "/admin/users",
+                get(admin::list_users_admin).post(admin::invite_user),
+            )
+            .route("/admin/users/{id}/deactivate", post(admin::deactivate_user))
+            .route("/admin/users/{id}/enable", post(admin::enable_user))
+            .route("/admin/users/{id}/role", post(admin::set_user_role))
+            .route(
+                "/admin/teams",
+                get(admin::list_teams).post(admin::create_team),
+            )
+            .route("/admin/channels", post(admin::create_channel_admin))
+            .route(
+                "/admin/settings",
+                get(admin::get_admin_settings).put(admin::put_admin_settings),
             )
             .route("/ws", get(ws::ws_upgrade))
             .with_state(state),

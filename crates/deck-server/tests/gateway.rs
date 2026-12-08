@@ -178,6 +178,70 @@ async fn register(
     ))
 }
 
+/// C6 variant of [register] with a custom display name (mention routing
+/// matches the exact display name).
+async fn register_as(
+    client: &reqwest::Client,
+    base: &str,
+    email: &str,
+    password: &str,
+    display_name: &str,
+) -> Result<(String, String, serde_json::Value), String> {
+    let resp = client
+        .post(format!("{base}/auth/register"))
+        .json(&serde_json::json!({
+            "email": email,
+            "password": password,
+            "display_name": display_name,
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("register: {e}"))?;
+    let status = resp.status();
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("register body: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("register failed: {status} {v}"));
+    }
+    Ok((
+        v["access_token"].as_str().unwrap().to_string(),
+        v["refresh_token"].as_str().unwrap().to_string(),
+        v["user"].clone(),
+    ))
+}
+
+/// Read frames until one of `types` arrives, skipping interleaved
+/// message/presence/typing frames.
+async fn ws_recv_typed(ws: &mut Ws, types: &[&str]) -> Result<serde_json::Value, String> {
+    for _ in 0..60 {
+        let v = ws_recv_json(ws).await?;
+        if types.contains(&v["type"].as_str().unwrap_or_default()) {
+            return Ok(v);
+        }
+    }
+    Err(format!("wanted one of {types:?} within 60 frames"))
+}
+
+/// Read up to `n` JSON frames, stopping early if the socket closes; each
+/// read is bounded by `window` so a quiet socket cannot hang the test.
+async fn ws_read_many(ws: &mut Ws, n: usize, window: Duration) -> Vec<serde_json::Value> {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        let frame = match tokio::time::timeout(window, ws.next()).await {
+            Ok(Some(Ok(f))) => f,
+            _ => break,
+        };
+        if let tokio_tungstenite::tungstenite::Message::Text(t) = frame {
+            if let Ok(v) = serde_json::from_str(t.as_str()) {
+                out.push(v);
+            }
+        }
+    }
+    out
+}
+
 /// Full round-trip: register -> channel -> WS join -> POST (seq envelope) ->
 /// resume replay on a fresh connection -> REST listing.
 #[tokio::test]
@@ -1277,6 +1341,941 @@ async fn c5_files_upload_dedup_and_messages() {
     drop(server);
     // Clean up the per-test content dir.
     let _ = std::fs::remove_dir_all(&files_dir);
+}
+
+// ── C6: notifications + admin console ──────────────────────────────────────
+
+/// C6: an @mention lands exactly one notifications row + one user-lane WS
+/// event for the mentioned member; the sender's socket and inbox stay clean.
+#[tokio::test]
+async fn c6_mention_notification_targets_only() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (access_a, _, user_a) = register_as(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "AliceIt",
+    )
+    .await
+    .expect("A registers");
+    assert_eq!(user_a["display_name"], "AliceIt");
+    let (access_b, _, _) = register_as(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "BobIt",
+    )
+    .await
+    .expect("B registers");
+
+    let ch_name = format!("c6-{}", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&access_a)
+        .json(&serde_json::json!({ "name": ch_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "channel created");
+    let channel_id = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let j = client
+        .post(format!("{base}/channels/{channel_id}/join"))
+        .bearer_auth(&access_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(j.status(), 204, "B joins the channel");
+
+    let mut ws_a = ws_connect(&base, Some(&access_a)).await.expect("A ws");
+    ws_send(
+        &mut ws_a,
+        &serde_json::json!({ "type": "join", "channel_id": channel_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_recv_json(&mut ws_a).await.unwrap()["type"], "join_ok");
+    let mut ws_b = ws_connect(&base, Some(&access_b)).await.expect("B ws");
+    ws_send(
+        &mut ws_b,
+        &serde_json::json!({ "type": "join", "channel_id": channel_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_recv_json(&mut ws_b).await.unwrap()["type"], "join_ok");
+
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access_a)
+        .json(&serde_json::json!({ "body": "@BobIt heads up" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let message_id = r.json::<serde_json::Value>().await.unwrap()["message"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // B's socket: the user-lane notification (the channel message envelope
+    // arrives first and is skipped).
+    let n = ws_recv_typed(&mut ws_b, &["notification"])
+        .await
+        .expect("B receives a user-lane notification");
+    assert_eq!(n["body"]["kind"], "mention");
+    assert_eq!(n["body"]["message_id"], message_id);
+    assert_eq!(n["body"]["channel_id"], channel_id);
+    assert_eq!(n["body"]["sender_display_name"], "AliceIt");
+    assert_eq!(n["body"]["preview"], "@BobIt heads up");
+    assert_eq!(n["seq"], 0, "user-lane events are ephemeral (no seq)");
+
+    // A's socket: the message envelope yes, a notification no.
+    let frames_a = ws_read_many(&mut ws_a, 5, Duration::from_secs(1)).await;
+    assert!(
+        frames_a.iter().any(|f| f["type"] == "message"),
+        "A still receives the channel message: {frames_a:?}"
+    );
+    assert!(
+        !frames_a.iter().any(|f| f["type"] == "notification"),
+        "the sender must not notify itself: {frames_a:?}"
+    );
+
+    // Inboxes: B has one unread mention row (with the channel name), A zero.
+    let inbox_b: serde_json::Value = client
+        .get(format!("{base}/me/notifications"))
+        .bearer_auth(&access_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_b["unread_total"], 1, "B has one unread: {inbox_b}");
+    assert_eq!(inbox_b["items"][0]["kind"], "mention");
+    assert_eq!(inbox_b["items"][0]["channel_name"], ch_name);
+    assert_eq!(inbox_b["items"][0]["message_id"], message_id);
+    assert_eq!(inbox_b["items"][0]["preview"], "@BobIt heads up");
+    let notification_id = inbox_b["items"][0]["id"].as_u64().unwrap();
+
+    let inbox_a: serde_json::Value = client
+        .get(format!("{base}/me/notifications"))
+        .bearer_auth(&access_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_a["unread_total"], 0, "A has nothing: {inbox_a}");
+
+    // Mark-by-ids -> unread_total drops and read_at is set.
+    let m = client
+        .post(format!("{base}/me/notifications/read"))
+        .bearer_auth(&access_b)
+        .json(&serde_json::json!({ "ids": [notification_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m.status(), 204);
+    let inbox_b2: serde_json::Value = client
+        .get(format!("{base}/me/notifications"))
+        .bearer_auth(&access_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_b2["unread_total"], 0, "mark read clears the count");
+    assert!(
+        inbox_b2["items"][0]["read_at"].is_string(),
+        "read_at is set: {inbox_b2}"
+    );
+}
+
+/// C6: @channel reaches every member EXCEPT DND users (manual override) and
+/// members whose per-channel level is 'never'.
+#[tokio::test]
+async fn c6_all_mention_dnd_and_level_gates() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (access_a, _, _) = register_as(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "AliceIt",
+    )
+    .await
+    .expect("A registers");
+    let (access_b, _, _) = register_as(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "BobIt",
+    )
+    .await
+    .expect("B registers");
+    let (access_c, _, _) = register_as(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "CarolIt",
+    )
+    .await
+    .expect("C registers");
+
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&access_a)
+        .json(&serde_json::json!({ "name": format!("c6-{}", Uuid::new_v4()) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let channel_id = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    for tok in [&access_b, &access_c] {
+        let j = client
+            .post(format!("{base}/channels/{channel_id}/join"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(j.status(), 204, "member joins");
+    }
+
+    // B: manual DND for the next hour (epoch ms). C: channel level 'never'.
+    let dnd_until = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_millis() as i64
+        + 3_600_000;
+    let r = client
+        .put(format!("{base}/me/settings"))
+        .bearer_auth(&access_b)
+        .json(&serde_json::json!({
+            "dnd_override_until": dnd_until,
+            "dnd_daily_start": null,
+            "dnd_daily_end": null,
+            "email_digest": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "B sets a manual DND override");
+    let r = client
+        .put(format!("{base}/channels/{channel_id}/notify"))
+        .bearer_auth(&access_c)
+        .json(&serde_json::json!({ "level": "never" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "C sets level never");
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["level"],
+        "never"
+    );
+
+    let mut ws_b = ws_connect(&base, Some(&access_b)).await.expect("B ws");
+    ws_send(
+        &mut ws_b,
+        &serde_json::json!({ "type": "join", "channel_id": channel_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_recv_json(&mut ws_b).await.unwrap()["type"], "join_ok");
+    let mut ws_c = ws_connect(&base, Some(&access_c)).await.expect("C ws");
+    ws_send(
+        &mut ws_c,
+        &serde_json::json!({ "type": "join", "channel_id": channel_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_recv_json(&mut ws_c).await.unwrap()["type"], "join_ok");
+
+    // @channel with B in DND and C at 'never': nobody is notified.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access_a)
+        .json(&serde_json::json!({ "body": "@channel hello all" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let frames_b = ws_read_many(&mut ws_b, 5, Duration::from_secs(1)).await;
+    assert!(
+        !frames_b.iter().any(|f| f["type"] == "notification"),
+        "DND silences everything: {frames_b:?}"
+    );
+    let frames_c = ws_read_many(&mut ws_c, 5, Duration::from_secs(1)).await;
+    assert!(
+        !frames_c.iter().any(|f| f["type"] == "notification"),
+        "level 'never' suppresses: {frames_c:?}"
+    );
+    for (tok, who) in [(&access_b, "B"), (&access_c, "C")] {
+        let inbox: serde_json::Value = client
+            .get(format!("{base}/me/notifications"))
+            .bearer_auth(tok)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(inbox["unread_total"], 0, "{who} inbox stays empty: {inbox}");
+    }
+
+    // C switches back to 'always': @channel reaches C, still not B (DND).
+    let r = client
+        .put(format!("{base}/channels/{channel_id}/notify"))
+        .bearer_auth(&access_c)
+        .json(&serde_json::json!({ "level": "always" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access_a)
+        .json(&serde_json::json!({ "body": "@channel round two" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let n = ws_recv_typed(&mut ws_c, &["notification"])
+        .await
+        .expect("C is notified at level 'always'");
+    assert_eq!(n["body"]["kind"], "all");
+    let frames_b2 = ws_read_many(&mut ws_b, 5, Duration::from_secs(1)).await;
+    assert!(
+        !frames_b2.iter().any(|f| f["type"] == "notification"),
+        "DND still silences B: {frames_b2:?}"
+    );
+    let inbox_c: serde_json::Value = client
+        .get(format!("{base}/me/notifications"))
+        .bearer_auth(&access_c)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox_c["unread_total"], 1,
+        "C has the @channel row: {inbox_c}"
+    );
+}
+
+/// C6: settings validation (HH:MM), @here routing, and mark-all-read.
+#[tokio::test]
+async fn c6_settings_validation_and_mark_all_read() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (access_a, _, _) = register_as(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "AliceIt",
+    )
+    .await
+    .expect("A registers");
+    let (access_b, _, _) = register_as(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "BobIt",
+    )
+    .await
+    .expect("B registers");
+
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&access_a)
+        .json(&serde_json::json!({ "name": format!("c6-{}", Uuid::new_v4()) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let channel_id = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let j = client
+        .post(format!("{base}/channels/{channel_id}/join"))
+        .bearer_auth(&access_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(j.status(), 204);
+
+    // Validation: out-of-range HH:MM -> 400, in-range -> echoed back.
+    let bad = client
+        .put(format!("{base}/me/settings"))
+        .bearer_auth(&access_b)
+        .json(&serde_json::json!({
+            "dnd_daily_start": "25:00",
+            "dnd_daily_end": null,
+            "dnd_override_until": null,
+            "email_digest": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), 400, "out-of-range HH:MM rejected");
+    let ok = client
+        .put(format!("{base}/me/settings"))
+        .bearer_auth(&access_b)
+        .json(&serde_json::json!({
+            "dnd_daily_start": "22:30",
+            "dnd_daily_end": "06:30",
+            "dnd_override_until": null,
+            "email_digest": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok.status(), 200, "valid window accepted");
+    let s: serde_json::Value = ok.json().await.unwrap();
+    assert_eq!(s["dnd_daily_start"], "22:30");
+    assert_eq!(s["dnd_daily_end"], "06:30");
+    let g: serde_json::Value = client
+        .get(format!("{base}/me/settings"))
+        .bearer_auth(&access_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(g["dnd_daily_start"], "22:30");
+    assert_eq!(g["dnd_daily_end"], "06:30");
+    assert_eq!(g["email_digest"], true, "digest defaults on");
+    // Clear the window again so the @here below cannot land inside a DND
+    // hour (CI server time is arbitrary).
+    let r = client
+        .put(format!("{base}/me/settings"))
+        .bearer_auth(&access_b)
+        .json(&serde_json::json!({
+            "dnd_daily_start": null,
+            "dnd_daily_end": null,
+            "dnd_override_until": null,
+            "email_digest": null
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // @here: B is the only other member and gets a 'here' row.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access_a)
+        .json(&serde_json::json!({ "body": "@here check this" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let inbox_b: serde_json::Value = client
+        .get(format!("{base}/me/notifications"))
+        .bearer_auth(&access_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_b["unread_total"], 1, "B has the @here row: {inbox_b}");
+    assert_eq!(inbox_b["items"][0]["kind"], "here");
+
+    // Mark all read -> the count drops and read_at is set.
+    let m = client
+        .post(format!("{base}/me/notifications/read"))
+        .bearer_auth(&access_b)
+        .json(&serde_json::json!({ "all": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(m.status(), 204);
+    let inbox_b2: serde_json::Value = client
+        .get(format!("{base}/me/notifications"))
+        .bearer_auth(&access_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_b2["unread_total"], 0);
+    assert!(
+        inbox_b2["items"][0]["read_at"].is_string(),
+        "read_at is set: {inbox_b2}"
+    );
+}
+
+/// C6: the admin console — bootstrap role, endpoint gating, invite +
+/// temp-password flow with forced change, team creation, and the
+/// last-active-admin guard.
+#[tokio::test]
+async fn c6_admin_console_flows() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let admin_email = format!("c6-{}@example.com", Uuid::new_v4());
+    let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (admin_access, _, admin_user) = register(&client, &base, &admin_email, "correct-horse-9")
+        .await
+        .expect("bootstrap admin registers");
+    assert_eq!(
+        admin_user["role"], "admin",
+        "DECK_ADMIN_EMAIL registers as admin"
+    );
+    let (member_access, _, member_user) = register(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+    )
+    .await
+    .expect("member registers");
+    assert_eq!(member_user["role"], "member");
+    let admin_id = admin_user["id"].as_str().unwrap().to_string();
+    let member_id = member_user["id"].as_str().unwrap().to_string();
+
+    // Gating: non-admins get 403 on /admin.
+    let r = client
+        .get(format!("{base}/admin/users"))
+        .bearer_auth(&member_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "members cannot touch /admin");
+
+    // User search.
+    let r = client
+        .get(format!("{base}/admin/users?q=it"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let list: serde_json::Value = r.json().await.unwrap();
+    let users = list["users"].as_array().unwrap();
+    assert!(
+        users.iter().any(|u| u["id"] == member_id),
+        "search finds the member: {list}"
+    );
+
+    // Registration gate: closed -> 403, reopened -> works.
+    let r = client
+        .put(format!("{base}/admin/settings"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "registration_open": false }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["registration_open"],
+        false
+    );
+    let r = client
+        .post(format!("{base}/auth/register"))
+        .json(&serde_json::json!({
+            "email": format!("c6-{}@example.com", Uuid::new_v4()),
+            "password": "***",
+            "display_name": "Gated"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "closed registration rejects signups");
+    let r = client
+        .put(format!("{base}/admin/settings"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "registration_open": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+
+    // Upload cap range validation.
+    let r = client
+        .put(format!("{base}/admin/settings"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "max_upload_mb": 0 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "max_upload_mb below 1 rejected");
+
+    // Invite -> temp password -> forced change -> old refresh dies.
+    let invite_email = format!("c6-{}@example.com", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/admin/users"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "email": invite_email, "display_name": "Invited It" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "invite ok");
+    let inv: serde_json::Value = r.json().await.unwrap();
+    let temp_password = inv["temp_password"].as_str().unwrap().to_string();
+    assert_eq!(
+        temp_password.chars().count(),
+        16,
+        "temp password is 16 chars"
+    );
+    assert_eq!(inv["user"]["must_change_password"], true);
+    assert_eq!(inv["user"]["email"], invite_email);
+    let r = client
+        .post(format!("{base}/admin/users"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "email": invite_email, "display_name": "Again" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "existing email conflicts");
+
+    let l = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({ "email": invite_email, "password": temp_password }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(l.status(), 200, "the temp password logs in");
+    let l: serde_json::Value = l.json().await.unwrap();
+    let inv_access = l["access_token"].as_str().unwrap().to_string();
+    let inv_refresh = l["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        l["user"]["must_change_password"], true,
+        "forced change pending"
+    );
+
+    let r = client
+        .post(format!("{base}/me/password"))
+        .bearer_auth(&inv_access)
+        .json(&serde_json::json!({
+            "current_password": temp_password,
+            "new_password": "***"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "password change ok");
+    let r: serde_json::Value = r.json().await.unwrap();
+    let inv_access2 = r["access_token"].as_str().unwrap().to_string();
+    assert_eq!(r["user"]["must_change_password"], false, "flag cleared");
+
+    let r = client
+        .post(format!("{base}/me/password"))
+        .bearer_auth(&inv_access2)
+        .json(&serde_json::json!({
+            "current_password": "***",
+            "new_password": "***"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "wrong current password rejected");
+
+    let r = client
+        .post(format!("{base}/auth/refresh"))
+        .json(&serde_json::json!({ "refresh_token": inv_refresh }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        401,
+        "old refresh token rejected after password change"
+    );
+
+    let me = client
+        .get(format!("{base}/me"))
+        .bearer_auth(&inv_access2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), 200, "the new access token works");
+    assert_eq!(
+        me.json::<serde_json::Value>().await.unwrap()["must_change_password"],
+        false
+    );
+
+    // Teams: create, subset rule, duplicate name, unknown id, list.
+    let team_name = format!("c6-{}", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/admin/teams"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({
+            "name": team_name,
+            "member_ids": [admin_id, member_id],
+            "admin_ids": [member_id]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "team created");
+    let t: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(t["team"]["member_count"], 2);
+    let r = client
+        .post(format!("{base}/admin/teams"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({
+            "name": team_name,
+            "member_ids": [admin_id],
+            "admin_ids": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "duplicate team name conflicts");
+    let r = client
+        .post(format!("{base}/admin/teams"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({
+            "name": format!("c6-{}", Uuid::new_v4()),
+            "member_ids": [admin_id],
+            "admin_ids": [member_id]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "admin_ids must be a subset of member_ids");
+    let r = client
+        .post(format!("{base}/admin/teams"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({
+            "name": format!("c6-{}", Uuid::new_v4()),
+            "member_ids": [Uuid::new_v4()],
+            "admin_ids": []
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "unknown member id is a 404");
+    let r = client
+        .get(format!("{base}/admin/teams"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let teams: serde_json::Value = r.json().await.unwrap();
+    assert!(teams["teams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|x| x["name"] == team_name));
+
+    // Roles: the last active admin cannot be demoted; once a second admin
+    // exists, both directions work.
+    let r = client
+        .post(format!("{base}/admin/users/{admin_id}/role"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "role": "member" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "demoting the last active admin is blocked");
+    let r = client
+        .post(format!("{base}/admin/users/{member_id}/role"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "role": "admin" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "promote ok");
+    let r = client
+        .post(format!("{base}/admin/users/{admin_id}/role"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "role": "member" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "demote ok once another admin exists");
+    let r = client
+        .post(format!("{base}/admin/users/{member_id}/role"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "role": "owner" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "unknown role rejected");
+}
+
+/// C6: deactivation kills logins, revokes the access token, and force-closes
+/// live WS connections with 4403; enabling restores logins; the last active
+/// admin cannot be deactivated.
+#[tokio::test]
+async fn c6_deactivate_revokes_and_closes_ws() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let admin_email = format!("c6-{}@example.com", Uuid::new_v4());
+    let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (admin_access, _, admin_user) = register(&client, &base, &admin_email, "correct-horse-9")
+        .await
+        .expect("admin registers");
+    let admin_id = admin_user["id"].as_str().unwrap().to_string();
+    let (x_access, _, x_user) = register(
+        &client,
+        &base,
+        &format!("c6-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+    )
+    .await
+    .expect("X registers");
+    let x_id = x_user["id"].as_str().unwrap().to_string();
+    let x_email = x_user["email"].as_str().unwrap().to_string();
+
+    // X lives in a channel with a live WS connection.
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "name": format!("c6-{}", Uuid::new_v4()) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let channel_id = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let j = client
+        .post(format!("{base}/channels/{channel_id}/join"))
+        .bearer_auth(&x_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(j.status(), 204, "X joins the channel");
+
+    let mut ws_x = ws_connect(&base, Some(&x_access)).await.expect("X ws");
+    ws_send(
+        &mut ws_x,
+        &serde_json::json!({ "type": "join", "channel_id": channel_id }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_recv_json(&mut ws_x).await.unwrap()["type"], "join_ok");
+
+    let r = client
+        .post(format!("{base}/admin/users/{x_id}/deactivate"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204, "deactivate ok");
+
+    // The live WS is force-closed with 4403.
+    let close_code = loop {
+        let Some(Ok(frame)) = ws_x.next().await else {
+            panic!("X ws ended without a Close frame");
+        };
+        if let tokio_tungstenite::tungstenite::Message::Close(f) = frame {
+            break f.map(|c| u16::from(c.code));
+        }
+    };
+    assert_eq!(
+        close_code,
+        Some(4403),
+        "deactivated accounts are closed with 4403"
+    );
+
+    // Login and the access token are dead.
+    let l = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({ "email": x_email, "password": "***" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(l.status(), 401, "disabled accounts cannot log in");
+    let me = client
+        .get(format!("{base}/me"))
+        .bearer_auth(&x_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(me.status(), 401, "the access token is revoked");
+
+    // Re-enable: logins work again.
+    let r = client
+        .post(format!("{base}/admin/users/{x_id}/enable"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204, "enable ok");
+    let l = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({ "email": x_email, "password": "***" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(l.status(), 200, "enabled accounts can log in again");
+
+    // The last active admin cannot be deactivated.
+    let r = client
+        .post(format!("{base}/admin/users/{admin_id}/deactivate"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 409, "cannot deactivate the last active admin");
 }
 
 /// Count regular files under `dir` recursively (including .tmp).

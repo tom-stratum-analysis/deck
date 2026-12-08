@@ -18,7 +18,15 @@ pub struct Config {
     pub files_dir: std::path::PathBuf,
     /// Upload size cap in MiB (DECK_MAX_UPLOAD_MB, default 50). Enforced
     /// WHILE streaming the upload; a larger body gets 413 before it lands.
+    /// C6: the admin can override this at runtime in company settings —
+    /// this env value is the fallback when the row is missing.
     pub max_upload_mb: u64,
+    /// SMTP server for the bundled email digest (DECK_SMTP_URL; optional).
+    /// `None` = the digest task is not spawned (logged at startup).
+    pub smtp_url: Option<String>,
+    /// From: address for digest mail (DECK_SMTP_FROM; optional — derived
+    /// from the URL's user part when unset, then deck@localhost).
+    pub smtp_from: Option<String>,
 }
 
 /// Path of the local env file (DECK_ENV_FILE, default `./deck.env`).
@@ -55,12 +63,29 @@ pub fn load() -> Result<Config, String> {
     let max_upload_mb_raw =
         std::env::var("DECK_MAX_UPLOAD_MB").unwrap_or_else(|_| "50".to_string());
     let max_upload_mb = validate::max_upload_mb(&max_upload_mb_raw)?;
+    // C6: optional bundled-email-digest SMTP config.
+    let smtp_url = match std::env::var("DECK_SMTP_URL") {
+        Ok(u) if !u.trim().is_empty() => {
+            validate::smtp_url(&u)?;
+            Some(u)
+        }
+        _ => None,
+    };
+    let smtp_from = match std::env::var("DECK_SMTP_FROM") {
+        Ok(f) if !f.trim().is_empty() => {
+            validate::smtp_from(&f)?;
+            Some(f)
+        }
+        _ => None,
+    };
     Ok(Config {
         host,
         port,
         web_dist: web_dist_path(),
         files_dir,
         max_upload_mb,
+        smtp_url,
+        smtp_from,
     })
 }
 
@@ -75,12 +100,17 @@ mod tests {
         std::env::remove_var("DECK_PORT");
         std::env::remove_var("DECK_FILES_DIR");
         std::env::remove_var("DECK_MAX_UPLOAD_MB");
+        std::env::remove_var("DECK_SMTP_URL");
+        std::env::remove_var("DECK_SMTP_FROM");
         let c = load().expect("load with defaults");
         assert_eq!(c.host, std::net::IpAddr::from([127, 0, 0, 1]));
         assert_eq!(c.port, 8080);
         // C5 defaults: files under the local state dir, 50 MiB upload cap.
         assert_eq!(c.files_dir, std::path::PathBuf::from(".deck/data/files"));
         assert_eq!(c.max_upload_mb, 50);
+        // C6: SMTP is optional — unset means the digest task is off.
+        assert!(c.smtp_url.is_none());
+        assert!(c.smtp_from.is_none());
 
         std::env::set_var("DECK_PORT", "not-a-port");
         let err = load().expect_err("bad port must fail");
@@ -98,5 +128,19 @@ mod tests {
         let err = load().expect_err("zero cap must fail");
         assert!(err.contains("DECK_MAX_UPLOAD_MB"), "clear message: {err}");
         std::env::remove_var("DECK_MAX_UPLOAD_MB");
+
+        // C6: bad SMTP config must fail with a clear message; a loopback
+        // placeholder URL is accepted (tests/demos run a local relay).
+        std::env::set_var("DECK_SMTP_URL", "not-a-url");
+        let err = load().expect_err("bad smtp url must fail");
+        assert!(err.contains("DECK_SMTP_URL"), "clear message: {err}");
+        std::env::remove_var("DECK_SMTP_URL");
+        std::env::set_var("DECK_SMTP_URL", "smtp://127.0.0.1:1025");
+        std::env::set_var("DECK_SMTP_FROM", "deck@localhost");
+        let c = load().expect("load with smtp config");
+        assert_eq!(c.smtp_url.as_deref(), Some("smtp://127.0.0.1:1025"));
+        assert_eq!(c.smtp_from.as_deref(), Some("deck@localhost"));
+        std::env::remove_var("DECK_SMTP_URL");
+        std::env::remove_var("DECK_SMTP_FROM");
     }
 }

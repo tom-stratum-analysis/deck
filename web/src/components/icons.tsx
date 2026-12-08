@@ -118,3 +118,96 @@ export function DocIcon({ className }: IconProps) {
     </svg>
   );
 }
+
+/** C6: notification bell. */
+export function BellIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M10 2.5a5 5 0 0 0-5 5v2.6c0 .8-.3 1.6-.9 2.2l-.8.9v.8h13.4v-.8l-.8-.9a3.1 3.1 0 0 1-.9-2.2V7.5a5 5 0 0 0-5-5Z"
+        strokeLinejoin="round"
+      />
+      <path d="M8.2 16a1.9 1.9 0 0 0 3.6 0" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** C6: settings gear. */
+export function GearIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="10" cy="10" r="2.4" />
+      <path
+        d="M10 2.8 11 4.7a5.6 5.6 0 0 1 1.9.8l2.2-.6 1.3 2.2-1.4 1.7c.1.4.1.8.1 1.2s0 .8-.1 1.2l1.4 1.7-1.3 2.2-2.2-.6a5.6 5.6 0 0 1-1.9.8L10 17.2l-1-1.9a5.6 5.6 0 0 1-1.9-.8l-2.2.6-1.3-2.2 1.4-1.7a6 6 0 0 1 0-2.4L3.6 7.1l1.3-2.2 2.2.6a5.6 5.6 0 0 1 1.9-.8l1-1.9Z"
+        strokeLinejoin="round"
+      />
+    </svg>
+  );
+}
+
+/** C6: admin shield. */
+export function ShieldIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <path
+        d="M10 2 4 4.5v5c0 3.8 2.6 6.6 6 8 3.4-1.4 6-4.2 6-8v-5L10 2Z"
+        strokeLinejoin="round"
+      />
+      <path d="m7.5 9.8 1.8 1.8 3.2-3.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** C6: expand/collapse chevron (channel menu). */
+export function ChevronIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="m6 8 4 4 4-4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** C6: copy (temp password, once-only display). */
+export function CopyIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <rect x="7" y="7" width="10" height="10" rx="1.5" />
+      <path d="M13 4.5V4a1.5 1.5 0 0 0-1.5-1.5h-7A1.5 1.5 0 0 0 3 4v7A1.5 1.5 0 0 0 4.5 12.5H5" strokeLinecap="round" />
+    </svg>
+  );
+}

@@ -42,25 +42,31 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
 /// Create a user and, in the SAME transaction, their permanent core
 /// membership — the structural core-team join (see 0001_core.sql).
 ///
-/// If either insert fails the whole transaction rolls back, so a user without
-/// a core membership can never exist; and the trigger on core_membership
-/// makes the row immutable once committed.
+/// `role` is 'member' or 'admin' (C6); `must_change_password` marks
+/// admin-invited accounts whose temp password must be changed on first
+/// login. If either insert fails the whole transaction rolls back, so a
+/// user without a core membership can never exist; and the trigger on
+/// core_membership makes the row immutable once committed.
 pub async fn create_user_with_core_membership(
     pool: &PgPool,
     email: &str,
     display_name: &str,
     password_hash: &str,
+    role: &str,
+    must_change_password: bool,
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
     let user_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO users (email, display_name, password_hash)
-         VALUES ($1, $2, $3)
+        "INSERT INTO users (email, display_name, password_hash, role, must_change_password)
+         VALUES ($1, $2, $3, $4, $5)
          RETURNING id",
     )
     .bind(email)
     .bind(display_name)
     .bind(password_hash)
+    .bind(role)
+    .bind(must_change_password)
     .fetch_one(&mut *tx)
     .await?;
 

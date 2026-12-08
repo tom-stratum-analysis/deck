@@ -177,6 +177,18 @@ pub async fn upload_file(
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     let user_id = user_from_token(&state, &token)?;
 
+    // C6: the upload cap is read from company settings at request time
+    // (admin-adjustable, 1..1024 MiB); the env default is the fallback when
+    // the row is missing or the DB read fails.
+    let max_upload_mb: u64 = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT max_upload_mb FROM company_settings WHERE id = 1), $1)",
+    )
+    .bind(state.max_upload_mb as i32)
+    .fetch_one(&state.pool)
+    .await
+    .map(|v: i32| v.clamp(1, 1024) as u64)
+    .unwrap_or(state.max_upload_mb);
+
     // Bounded temp file under .tmp (never RAM): the upload streams here.
     let tmp_dir = state.files_dir.join(".tmp");
     tokio::fs::create_dir_all(&tmp_dir)
@@ -216,14 +228,14 @@ pub async fn upload_file(
                         ApiError::bad_request(format!("invalid multipart form: {e}"))
                     })?;
                     total += chunk.len() as u64;
-                    if exceeds_cap(total, state.max_upload_mb) {
+                    if exceeds_cap(total, max_upload_mb) {
                         // Cap crossed mid-stream: reject NOW and drop the
                         // temp file — the client gets 413 before the body
                         // can complete, at most one cap of I/O was spent.
                         let _ = tokio::fs::remove_file(&tmp_path).await;
                         return Err(ApiError(
                             StatusCode::PAYLOAD_TOO_LARGE,
-                            format!("upload exceeds limit of {} MiB", state.max_upload_mb),
+                            format!("upload exceeds limit of {max_upload_mb} MiB"),
                         ));
                     }
                     Update::update(&mut hasher, chunk.as_ref());

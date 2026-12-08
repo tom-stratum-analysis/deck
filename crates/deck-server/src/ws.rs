@@ -21,6 +21,9 @@
 //!                     {type:"typing",channel_id,ts_ms,body:{user_id,on}}
 //!                     {type:"presence",channel_id,ts_ms,
 //!                       body:{user_id,online,online_count}}
+//!                     {type:"notification",channel_id,ts_ms,
+//!                       body:{notification_id,kind,message_id,
+//!                             channel_id,preview,sender_display_name}}  (C6)
 //!                     {type:"rate_limited"}  {type:"error",message}
 //!
 //! Ephemeral events (typing/presence; reactions arrive from the REST layer)
@@ -29,6 +32,15 @@
 //! broadcast to the channel but each connection's forwarder drops copies
 //! destined for its own user (you already know you are typing); presence is
 //! broadcast to everyone, including the joiner/leaver.
+//!
+//! C6 user lane: every connection also subscribes to its user's lane
+//! (hub::subscribe_user) at auth time, so `notification` events reach the
+//! user on every live connection regardless of joined channels. Deactivated
+//! accounts get their connections force-closed with 4403 (hub::remove_user
+//! signals each connection's stop switch).
+//!
+//! Close codes: 4401 unauthenticated (bad/missing token), 4403 account
+//! deactivated while connected.
 //!
 //! Pings: tungstenite answers protocol pings automatically (client pings are
 //! tolerated). App level: the server pings every 25 s and closes after 2
@@ -63,6 +75,8 @@ const FRAME_RATE_PER_SEC: u32 = 20;
 const FRAME_BURST: u32 = 100;
 /// Close code: unauthenticated.
 const CLOSE_UNAUTHENTICATED: u16 = 4401;
+/// Close code: account deactivated while connected (C6).
+const CLOSE_ACCOUNT_DISABLED: u16 = 4403;
 
 #[derive(Deserialize)]
 pub struct WsParams {
@@ -116,6 +130,17 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
         return;
     };
 
+    // C6: user-scoped lane — notification events reach this connection
+    // regardless of which channels are joined (see hub::subscribe_user).
+    let mut user_rx = state.hub.subscribe_user(user_id);
+    // Stop switch consumed by hub::remove_user on deactivation: the main
+    // loop receives one signal and closes with 4403.
+    let conn_id = Uuid::new_v4();
+    let (user_stop_tx, mut user_stop_rx) = tokio::sync::mpsc::channel::<()>(1);
+    state
+        .hub
+        .register_user_connection(user_id, conn_id, user_stop_tx);
+
     let limiter = DefaultDirectRateLimiter::direct(
         Quota::per_second(NonZeroU32::new(FRAME_RATE_PER_SEC).expect("non-zero"))
             .allow_burst(NonZeroU32::new(FRAME_BURST).expect("non-zero")),
@@ -129,6 +154,9 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
     let mut last_peer_frame = Instant::now();
     let mut ping_timer = tokio::time::interval(PING_INTERVAL);
     ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Set when the 4403 deactivation close was sent, so the teardown below
+    // does not send a second close frame on the same socket.
+    let mut closed_disabled = false;
 
     loop {
         tokio::select! {
@@ -202,6 +230,30 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
                     break;
                 }
             }
+            env = user_rx.recv() => {
+                // C6 user lane: user-scoped ephemerals (notifications).
+                match env {
+                    Ok(env) => {
+                        if out_tx.send(env).await.is_err() {
+                            break; // main loop is gone
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        continue; // the REST inbox is the truth
+                    }
+                    Err(_) => {} // lane closed: no-op
+                }
+            }
+            _ = user_stop_rx.recv() => {
+                // C6: account deactivated — force-close with 4403.
+                let _ = socket.send(Message::Close(Some(CloseFrame {
+                    code: CLOSE_ACCOUNT_DISABLED,
+                    reason: "account disabled".into(),
+                })))
+                .await;
+                closed_disabled = true;
+                break;
+            }
         }
     }
 
@@ -213,8 +265,12 @@ async fn handle_socket(state: AppState, mut socket: WebSocket, params: WsParams)
             broadcast_presence(&state, *cid, user_id, false);
         }
     }
+    // Normal teardown path: forget the user-lane connection.
+    state.hub.unregister_user_connection(user_id, conn_id);
 
-    let _ = socket.send(Message::Close(None)).await;
+    if !closed_disabled {
+        let _ = socket.send(Message::Close(None)).await;
+    }
     // `channels` dropped here: forwarder tasks end.
 }
 

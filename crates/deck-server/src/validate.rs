@@ -92,6 +92,43 @@ pub fn max_upload_mb(s: &str) -> Result<u64, String> {
     }
 }
 
+/// Validate an SMTP URL (DECK_SMTP_URL): `smtp://` or `smtps://` scheme with
+/// a non-empty authority (host). No CHANGE_ME placeholders left.
+pub fn smtp_url(s: &str) -> Result<(), String> {
+    if s.contains("CHANGE_ME") {
+        return Err("DECK_SMTP_URL still contains CHANGE_ME — replace it with real values".into());
+    }
+    let rest = s
+        .strip_prefix("smtp://")
+        .or_else(|| s.strip_prefix("smtps://"))
+        .ok_or_else(|| format!("DECK_SMTP_URL must start with smtp:// or smtps://, got {s:?}"))?;
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    let host_part = authority.rsplit('@').next().unwrap_or(authority);
+    if host_part.is_empty() {
+        return Err(format!("DECK_SMTP_URL has no host, got {s:?}"));
+    }
+    Ok(())
+}
+
+/// Validate an SMTP From address (DECK_SMTP_FROM): a `local@domain` mailbox
+/// with a single '@' and non-empty halves. Deliberately looser than
+/// `email()` — internal relays accept hostnames without TLD dots
+/// (e.g. `deck@localhost`).
+pub fn smtp_from(s: &str) -> Result<(), String> {
+    if s.matches('@').count() != 1 {
+        return Err(format!(
+            "DECK_SMTP_FROM must be a mailbox address like name@example.com, got {s:?}"
+        ));
+    }
+    let (local, domain) = s.split_once('@').expect("count checked");
+    if local.is_empty() || domain.is_empty() {
+        return Err(format!(
+            "DECK_SMTP_FROM must be a mailbox address like name@example.com, got {s:?}"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -176,5 +213,26 @@ mod tests {
             max_upload_mb("99999999999999999999999").is_err(),
             "overflow"
         );
+    }
+
+    #[test]
+    fn smtp_url_rules() {
+        assert!(smtp_url("smtp://127.0.0.1:1025").is_ok());
+        assert!(smtp_url("smtp://user:***@127.0.0.1:25").is_ok());
+        assert!(smtp_url("smtps://mailer@smtp.example.com:465").is_ok());
+        assert!(smtp_url("smtp://").is_err(), "no host");
+        assert!(smtp_url("http://127.0.0.1:1025").is_err(), "wrong scheme");
+        assert!(smtp_url("127.0.0.1:1025").is_err(), "no scheme");
+        assert!(smtp_url("smtp://CHANGE_ME:CHANGE_ME@127.0.0.1:1025").is_err());
+    }
+
+    #[test]
+    fn smtp_from_rules() {
+        assert!(smtp_from("deck@localhost").is_ok());
+        assert!(smtp_from("deck-bounces@corp.example").is_ok());
+        assert!(smtp_from("deck@").is_err(), "empty domain");
+        assert!(smtp_from("@localhost").is_err(), "empty local");
+        assert!(smtp_from("deck").is_err(), "no at sign");
+        assert!(smtp_from("deck@a@b").is_err(), "two at signs");
     }
 }

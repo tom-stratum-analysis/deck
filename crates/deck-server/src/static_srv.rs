@@ -22,6 +22,7 @@ use tower_http::services::{ServeDir, ServeFile};
 
 /// Path prefixes owned by the API — the SPA fallback must never shadow them.
 const API_PREFIXES: &[&str] = &[
+    "/admin",
     "/auth",
     "/channels",
     "/files",

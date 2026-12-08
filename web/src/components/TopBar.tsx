@@ -1,59 +1,189 @@
-import type { Channel } from "../types";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import type { Channel, NotifyLevel } from "../types";
+import { useAuth } from "../auth";
 import type { WsPhase } from "../ws/client";
 import { Avatar } from "./Avatar";
+import { ChevronIcon, GearIcon } from "./icons";
+
+const LEVELS: { value: NotifyLevel; label: string }[] = [
+  { value: "always", label: "Always notify" },
+  { value: "mentions", label: "Only @mentions" },
+  { value: "never", label: "Mute" },
+];
 
 export function TopBar({
   channel,
   wsPhase,
   presence,
+  bell,
+  onOpenSettings,
+  onLeft,
 }: {
   channel: Channel;
   wsPhase: WsPhase;
   /** C4: users connected right now on this channel (live presence). */
   presence?: ReadonlyArray<{ id: string; name: string }>;
+  /** C6: notification bell + panel (rendered by the Shell). */
+  bell?: ReactNode;
+  /** C6: open the personal settings modal. */
+  onOpenSettings: () => void;
+  /** C6: the user left this channel (the Shell drops it from the list). */
+  onLeft?: (channelId: string) => void;
 }) {
+  const { api } = useAuth();
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [level, setLevel] = useState<NotifyLevel | null>(null);
+  const [busy, setBusy] = useState(false);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  // The TopBar is remounted per channel (keyed in the Shell), so a fetch on
+  // first open is the whole lifecycle.
+  useEffect(() => {
+    if (!menuOpen) return;
+    api
+      .getChannelNotify(channel.id)
+      .then(setLevel)
+      .catch(() => setLevel(null));
+  }, [menuOpen, api, channel.id]);
+
+  // Close on outside click.
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onDoc = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) setMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    return () => document.removeEventListener("mousedown", onDoc);
+  }, [menuOpen]);
+
+  const setLevelSafe = async (l: NotifyLevel) => {
+    setBusy(true);
+    try {
+      await api.setChannelNotify(channel.id, l);
+      setLevel(l);
+    } catch {
+      // transient: the menu closes anyway; the user can retry
+    } finally {
+      setBusy(false);
+      setMenuOpen(false);
+    }
+  };
+
+  const leave = async () => {
+    setMenuOpen(false);
+    setBusy(true);
+    try {
+      await api.leaveChannel(channel.id);
+      onLeft?.(channel.id);
+    } catch {
+      // a transient failure just stays put
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const live = wsPhase === "open" || wsPhase === "resuming";
   const online = presence ?? [];
   const shown = online.slice(0, 3);
   const overflow = online.length - shown.length;
   return (
     <header className="flex h-14 shrink-0 items-center gap-3 border-b border-shell-600/30 bg-shell-900 px-4">
-      <div className="min-w-0">
-        <h1 className="truncate text-[15px] font-semibold tracking-wide text-ink-100">
-          <span className="text-brand-300">#</span> {channel.name}
-        </h1>
-        {channel.topic && <p className="truncate text-xs text-ink-700">{channel.topic}</p>}
-      </div>
-      <span
-        className={`ml-auto flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium tracking-wide ${
-          live
-            ? "border-brand-500/30 bg-brand-900/40 text-brand-300"
-            : "border-warn-400/30 bg-warn-400/10 text-warn-300"
-        }`}
-        title={live ? "Connected to the realtime gateway" : "Reconnecting to the gateway"}
-      >
-        <span className={`h-1.5 w-1.5 rounded-full ${live ? "bg-brand-400" : "animate-pulse bg-warn-400"}`} />
-        {live ? "live" : "reconnecting"}
-      </span>
-      {/* C4: connected users — stacked avatars (max 3 + overflow) with count. */}
-      {online.length > 0 && (
-        <div
-          className="flex shrink-0 items-center gap-1.5"
-          title={`${online.length} online: ${online.map((u) => u.name).join(", ")}`}
+      <div className="relative min-w-0" ref={menuRef}>
+        <button
+          type="button"
+          onClick={() => setMenuOpen((o) => !o)}
+          className="-mx-1.5 flex min-w-0 items-center gap-1.5 rounded-md px-1.5 py-1 hover:bg-shell-750"
+          title="Channel settings"
         >
-          <div className="flex -space-x-1.5">
-            {shown.map((u) => (
-              <span key={u.id} className="rounded-full ring-2 ring-shell-900">
-                <Avatar id={u.id} name={u.name} size="sm" />
-              </span>
+          <h1 className="truncate text-[15px] font-semibold tracking-wide text-ink-100">
+            <span className="text-brand-300">#</span> {channel.name}
+          </h1>
+          <ChevronIcon
+            className={`h-3.5 w-3.5 shrink-0 text-ink-700 transition-transform ${
+              menuOpen ? "rotate-180" : ""
+            }`}
+          />
+        </button>
+        {channel.topic && !menuOpen && (
+          <p className="truncate pl-1.5 text-xs text-ink-700">{channel.topic}</p>
+        )}
+        {menuOpen && (
+          <div className="absolute top-full left-0 z-30 mt-1 w-60 rounded-xl border border-shell-600/50 bg-shell-850 p-1.5 shadow-2xl">
+            <p className="px-2 pb-1 pt-1 text-[10px] font-semibold tracking-wider text-ink-700 uppercase">
+              Notifications
+            </p>
+            {LEVELS.map((l) => (
+              <button
+                key={l.value}
+                type="button"
+                disabled={busy}
+                onClick={() => void setLevelSafe(l.value)}
+                className={`flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-xs transition-colors hover:bg-shell-750 disabled:opacity-50 ${
+                  level === l.value ? "text-brand-300" : "text-ink-300"
+                }`}
+              >
+                {l.label}
+                {level === l.value && <span className="text-[10px]">✓</span>}
+              </button>
             ))}
+            {channel.team_id !== null && (
+              <>
+                <div className="mx-1 my-1.5 border-t border-shell-600/40" />
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void leave()}
+                  className="w-full rounded-md px-2 py-1.5 text-left text-xs text-danger-300 transition-colors hover:bg-shell-750 disabled:opacity-50"
+                >
+                  Leave #{channel.name}
+                </button>
+              </>
+            )}
           </div>
-          <span className="text-[11px] text-ink-500 tabular-nums">
-            {online.length > 3 ? `${online.length}` : ""}
-            {online.length > 3 && overflow > 0 ? ` (+${overflow} more)` : ""}
-          </span>
-        </div>
-      )}
+        )}
+      </div>
+      <div className="ml-auto flex shrink-0 items-center gap-2.5">
+        <span
+          className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium tracking-wide ${
+            live
+              ? "border-brand-500/30 bg-brand-900/40 text-brand-300"
+              : "border-warn-400/30 bg-warn-400/10 text-warn-300"
+          }`}
+          title={live ? "Connected to the realtime gateway" : "Reconnecting to the gateway"}
+        >
+          <span className={`h-1.5 w-1.5 rounded-full ${live ? "bg-brand-400" : "animate-pulse bg-warn-400"}`} />
+          {live ? "live" : "reconnecting"}
+        </span>
+        {/* C4: connected users — stacked avatars (max 3 + overflow) with count. */}
+        {online.length > 0 && (
+          <div
+            className="flex shrink-0 items-center gap-1.5"
+            title={`${online.length} online: ${online.map((u) => u.name).join(", ")}`}
+          >
+            <div className="flex -space-x-1.5">
+              {shown.map((u) => (
+                <span key={u.id} className="rounded-full ring-2 ring-shell-900">
+                  <Avatar id={u.id} name={u.name} size="sm" />
+                </span>
+              ))}
+            </div>
+            <span className="text-[11px] text-ink-500 tabular-nums">
+              {online.length > 3 ? `${online.length}` : ""}
+              {online.length > 3 && overflow > 0 ? ` (+${overflow} more)` : ""}
+            </span>
+          </div>
+        )}
+        {/* C6: notification bell (badge + panel) and personal settings. */}
+        {bell}
+        <button
+          type="button"
+          onClick={onOpenSettings}
+          title="Settings"
+          className="rounded-md p-2 text-ink-500 transition-colors hover:bg-shell-750 hover:text-ink-300"
+        >
+          <GearIcon className="h-5 w-5" />
+        </button>
+      </div>
     </header>
   );
 }

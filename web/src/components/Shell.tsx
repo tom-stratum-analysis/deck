@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
-import type { Channel, DirectoryUser, PresenceBody, TypingBody, WsFrame } from "../types";
+import type {
+  Channel,
+  DirectoryUser,
+  NotificationBody,
+  NotificationItem,
+  PresenceBody,
+  TypingBody,
+  WsFrame,
+} from "../types";
 import { DeckSocket, type WsPhase } from "../ws/client";
+import { AdminConsole } from "./AdminConsole";
 import { ChannelView } from "./ChannelView";
+import { NotificationBell } from "./NotificationBell";
+import { SettingsModal } from "./SettingsModal";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 
@@ -24,7 +35,7 @@ interface UnreadMeta {
 const TYPING_DECAY_MS = 3000;
 
 export function Shell() {
-  const { user, api, getAccessToken } = useAuth();
+  const { user, api, getAccessToken, clearSession } = useAuth();
   const [channels, setChannels] = useState<Channel[]>([]);
   const [channelsLoading, setChannelsLoading] = useState(true);
   const [channelsError, setChannelsError] = useState<string | null>(null);
@@ -40,6 +51,15 @@ export function Shell() {
   const [presence, setPresence] = useState<ReadonlyMap<string, string[]>>(new Map());
   // C4: per-channel typing users (ephemeral; decays after 3 s of silence).
   const [typing, setTyping] = useState<ReadonlyMap<string, string[]>>(new Map());
+  // C6: which main pane is showing (channels | admin console).
+  const [view, setView] = useState<"channels" | "admin">("channels");
+  // C6: recent notifications for the bell (newest first) + live unread total.
+  const [notifItems, setNotifItems] = useState<NotificationItem[]>([]);
+  const [notifUnread, setNotifUnread] = useState(0);
+  const [bellOpen, setBellOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  // C6: jump-to-message for the already-open channel (no-remount clicks).
+  const [focusRequest, setFocusRequest] = useState<{ messageId: string; nonce: number } | null>(null);
 
   const socketRef = useRef<DeckSocket | null>(null);
   const handlersRef = useRef<Map<string, ChannelHandler>>(new Map());
@@ -48,6 +68,9 @@ export function Shell() {
   /** Mirror of activeId for callbacks (the socket effect closes over it once). */
   const activeIdRef = useRef<string | null>(null);
   activeIdRef.current = activeId;
+  /** C6: mirror of the channel list, for the socket's notification labels. */
+  const channelsRef = useRef<Channel[]>(channels);
+  channelsRef.current = channels;
   /** Typing timestamps (channel -> user -> last-seen ms) for 3 s decay. */
   const typingTimesRef = useRef<Map<string, Map<string, number>>>(new Map());
   /** Mark-read coalescing: newest seq per channel, flushed as one POST batch. */
@@ -79,6 +102,24 @@ export function Shell() {
         if (!cancelled) setChannelsLoading(false);
       }
     })();
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  // C6: seed the bell with the most recent notifications + the unread total.
+  useEffect(() => {
+    let cancelled = false;
+    void api
+      .listNotifications({ limit: 50 })
+      .then((r) => {
+        if (cancelled) return;
+        setNotifItems(r.items);
+        setNotifUnread(r.unread_total);
+      })
+      .catch(() => {
+        // non-fatal: the bell stays empty until the next WS event or reload
+      });
     return () => {
       cancelled = true;
     };
@@ -192,6 +233,27 @@ export function Shell() {
         onReaction: (env) => {
           if (env.channel_id) handlersRef.current.get(env.channel_id)?.onReaction?.(env);
         },
+        // C6: a notification arrived (user-lane, seq-less ephemeral) —
+        // prepend it to the bell and bump the badge. The sender never gets
+        // one for their own messages.
+        onNotification: (env) => {
+          const b = env.body as NotificationBody | undefined;
+          if (!b) return;
+          const ch = channelsRef.current.find((c) => c.id === b.channel_id);
+          const item: NotificationItem = {
+            id: b.notification_id,
+            kind: b.kind,
+            channel_id: b.channel_id,
+            channel_name: ch?.name ?? "—",
+            message_id: b.message_id,
+            preview: b.preview,
+            sender_display_name: b.sender_display_name,
+            created_at: new Date(env.ts_ms ?? Date.now()).toISOString(),
+            read_at: null,
+          };
+          setNotifItems((prev) => [item, ...prev].slice(0, 50));
+          setNotifUnread((n) => n + 1);
+        },
         onRateLimited: () => setRateLimited(true),
         onUnauthenticated: () => {
           // The server closed us with 4401: rotate the token pair, then
@@ -207,6 +269,9 @@ export function Shell() {
             }
           })();
         },
+        // C6: an admin deactivated this account — a reconnect cannot
+        // recover; drop the whole session back to the login page.
+        onDisabled: clearSession,
         onPhase: (phase) => setWsPhase(phase),
       },
     });
@@ -220,7 +285,7 @@ export function Shell() {
       sock.stop();
       socketRef.current = null;
     };
-  }, [user, api, getAccessToken, queueRead]);
+  }, [user, api, getAccessToken, queueRead, clearSession]);
 
   // C4: typing indicators decay after 3 s of silence (the client re-announces
   // every 1.5 s while actively typing, so a live typist never drops out).
@@ -285,6 +350,83 @@ export function Shell() {
     [queueRead],
   );
 
+  // C6: switch main pane; returning to channels opens one if none is active.
+  const handleView = useCallback(
+    (v: "channels" | "admin") => {
+      setView(v);
+      setBellOpen(false);
+      if (v === "channels" && activeIdRef.current === null && channelsRef.current.length > 0) {
+        const first =
+          channelsRef.current.find((c) => c.name === "general") ?? channelsRef.current[0];
+        if (first) selectChannel(first.id);
+      }
+    },
+    [selectChannel],
+  );
+
+  // C6: the user left a team channel — drop it from the rail.
+  const handleLeft = useCallback(
+    (channelId: string) => {
+      const next = channelsRef.current.filter((c) => c.id !== channelId);
+      setChannels(next);
+      setUnreadMeta((m) => {
+        const copy = new Map(m);
+        copy.delete(channelId);
+        return copy;
+      });
+      if (activeIdRef.current === channelId) {
+        const fallback = next.find((c) => c.name === "general") ?? next[0] ?? null;
+        if (fallback) selectChannel(fallback.id);
+        else setActiveId(null);
+      }
+    },
+    [selectChannel],
+  );
+
+  // C6: open a notification — mark read, navigate, and jump to the message.
+  // The ?focus= query param drives ChannelView on (re)mount (a different
+  // channel); the focusRequest prop drives the already-open channel.
+  const openNotification = useCallback(
+    (n: NotificationItem) => {
+      setBellOpen(false);
+      if (n.read_at === null) {
+        void api
+          .markNotificationsRead({ ids: [n.id] })
+          .then(() => {
+            const now = new Date().toISOString();
+            setNotifItems((prev) =>
+              prev.map((x) => (x.id === n.id && x.read_at === null ? { ...x, read_at: now } : x)),
+            );
+            setNotifUnread((c) => Math.max(0, c - 1));
+          })
+          .catch(() => {
+            // non-fatal: the item simply keeps its dot
+          });
+      }
+      setView("channels");
+      const url = new URL(window.location.href);
+      url.searchParams.set("focus", n.message_id);
+      window.history.pushState(null, "", url.pathname + url.search);
+      if (activeIdRef.current !== n.channel_id) selectChannel(n.channel_id);
+      setFocusRequest({ messageId: n.message_id, nonce: Date.now() });
+    },
+    [api, selectChannel],
+  );
+
+  // C6: mark the whole inbox read.
+  const markAllRead = useCallback(() => {
+    void api
+      .markNotificationsRead({ all: true })
+      .then(() => {
+        const now = new Date().toISOString();
+        setNotifItems((prev) => prev.map((x) => (x.read_at === null ? { ...x, read_at: now } : x)));
+        setNotifUnread(0);
+      })
+      .catch(() => {
+        // non-fatal
+      });
+  }, [api]);
+
   const activeChannel = channels.find((c) => c.id === activeId) ?? null;
 
   // C4: sidebar badges — unread count per channel (last - read).
@@ -307,14 +449,38 @@ export function Shell() {
       <Sidebar
         channels={channels}
         loading={channelsLoading}
-        activeId={activeId}
-        onSelect={selectChannel}
+        activeId={view === "channels" ? activeId : null}
+        onSelect={(id) => {
+          setView("channels");
+          selectChannel(id);
+        }}
         unread={unreadCounts}
+        isAdmin={user?.role === "admin"}
+        view={view}
+        onView={handleView}
       />
       <main className="flex min-w-0 flex-1 flex-col bg-shell-900">
-        {activeChannel ? (
+        {view === "admin" && user?.role === "admin" ? (
+          <AdminConsole />
+        ) : activeChannel ? (
           <>
-            <TopBar channel={activeChannel} wsPhase={wsPhase} presence={presenceUsers} />
+            <TopBar
+              channel={activeChannel}
+              wsPhase={wsPhase}
+              presence={presenceUsers}
+              onOpenSettings={() => setSettingsOpen(true)}
+              onLeft={handleLeft}
+              bell={
+                <NotificationBell
+                  items={notifItems}
+                  unread={notifUnread}
+                  open={bellOpen}
+                  onToggle={() => setBellOpen((o) => !o)}
+                  onOpenItem={openNotification}
+                  onMarkAllRead={markAllRead}
+                />
+              }
+            />
             {rateLimited && (
               <div className="flex shrink-0 items-center justify-center gap-2 border-b border-warn-400/20 bg-warn-400/10 px-4 py-1.5 text-xs text-warn-300">
                 Rate limited — live updates are paused briefly.
@@ -329,6 +495,7 @@ export function Shell() {
               registerHandler={registerHandler}
               typingUsers={typingNames}
               sendTyping={sendTyping}
+              focusRequest={focusRequest}
             />
           </>
         ) : (
@@ -348,6 +515,8 @@ export function Shell() {
           </div>
         )}
       </main>
+      {/* C6: personal settings (DND override + daily schedule, email digest). */}
+      <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
   );
 }

@@ -20,7 +20,13 @@ interface AuthContextValue {
   getAccessToken: () => string | null;
   login: (email: string, password: string) => Promise<void>;
   register: (email: string, password: string, displayName: string) => Promise<void>;
+  /** C6: forced password change — adopts the fresh pair (all other sessions
+   * are invalidated server-side). */
+  changePassword: (current: string, next: string) => Promise<void>;
   logout: () => Promise<void>;
+  /** C6: drop the local session without a server call (account deactivated:
+   * the WS was closed 4403 and every credential is already gone). */
+  clearSession: () => void;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -103,12 +109,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     [api, applySession],
   );
 
+  const changePassword = useCallback(
+    async (current: string, next: string) => {
+      const pair = await api.changePassword(current, next);
+      applySession(pair);
+    },
+    [api, applySession],
+  );
+
   const logout = useCallback(async () => {
     await api.logout();
     tokenRef.current = null;
     clearRefreshToken();
     setUser(null);
   }, [api]);
+
+  const clearSession = useCallback(() => {
+    tokenRef.current = null;
+    clearRefreshToken();
+    setUser(null);
+  }, []);
 
   const value = useMemo(
     () => ({
@@ -118,9 +138,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       getAccessToken: () => tokenRef.current,
       login,
       register,
+      changePassword,
       logout,
+      clearSession,
     }),
-    [user, ready, api, login, register, logout],
+    [user, ready, api, login, register, changePassword, logout, clearSession],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

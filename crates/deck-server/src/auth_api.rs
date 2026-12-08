@@ -1,8 +1,11 @@
 //! Auth endpoints: register / login / refresh / logout / me.
 //!
-//! NOTE (C2): open registration is BOOTSTRAP-ONLY. C6 gates it behind an
-//! admin console (roles/invites); until then anyone with network access can
-//! create an account.
+//! Registration (C6): gated by `company_settings.registration_open` (the
+//! admin console's company settings) — 403 'registration is closed' when
+//! off. Bootstrap seam: an account whose email matches `DECK_ADMIN_EMAIL`
+//! (case-insensitive) self-registers with the admin role; all other
+//! registrations land as members. Once registration is closed, new users
+//! arrive via admin invites (see `admin`).
 
 use axum::extract::State;
 use axum::Json;
@@ -22,6 +25,10 @@ pub struct UserJson {
     pub id: Uuid,
     pub email: String,
     pub display_name: String,
+    /// C6: 'member' or 'admin' (drives the web admin rail).
+    pub role: String,
+    /// C6: true until the first password change (admin-invited accounts).
+    pub must_change_password: bool,
 }
 
 #[derive(Serialize)]
@@ -63,22 +70,28 @@ fn user_from_token(state: &AppState, token: &str) -> Result<Uuid, ApiError> {
         .ok_or_else(|| ApiError::unauthorized("access token is invalid or expired"))
 }
 
-async fn fetch_user(pool: &PgPool, id: Uuid) -> Result<UserJson, ApiError> {
-    let row: Option<(String, String)> =
-        sqlx::query_as("SELECT email, display_name FROM users WHERE id = $1")
-            .bind(id)
-            .fetch_optional(pool)
-            .await?;
-    row.map(|(email, display_name)| UserJson {
-        id,
-        email,
-        display_name,
-    })
+pub async fn fetch_user(pool: &PgPool, id: Uuid) -> Result<UserJson, ApiError> {
+    let row: Option<(String, String, String, bool)> = sqlx::query_as(
+        "SELECT email, display_name, role, must_change_password
+         FROM users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?;
+    row.map(
+        |(email, display_name, role, must_change_password)| UserJson {
+            id,
+            email,
+            display_name,
+            role,
+            must_change_password,
+        },
+    )
     .ok_or_else(|| ApiError::not_found("user not found"))
 }
 
 /// Build the token-pair response for a freshly authenticated user.
-async fn token_response(state: &AppState, user_id: Uuid) -> Result<TokenResponse, ApiError> {
+pub async fn token_response(state: &AppState, user_id: Uuid) -> Result<TokenResponse, ApiError> {
     let access_token = state.sessions.issue(user_id);
     let refresh_token = auth::issue_refresh(&state.pool, user_id)
         .await
@@ -96,7 +109,7 @@ async fn token_response(state: &AppState, user_id: Uuid) -> Result<TokenResponse
 /// (team_id, name) never conflicts for NULL team_id (NULLs are distinct in
 /// unique indexes), so de-duplication is application-level: an advisory
 /// transaction lock serializes concurrent first registrations.
-async fn ensure_general_channel(pool: &PgPool) -> Result<Uuid, ApiError> {
+pub async fn ensure_general_channel(pool: &PgPool) -> Result<Uuid, ApiError> {
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext('deck:general-channel'))")
         .execute(&mut *tx)
@@ -122,7 +135,7 @@ async fn ensure_general_channel(pool: &PgPool) -> Result<Uuid, ApiError> {
     Ok(id)
 }
 
-/// POST /auth/register — bootstrap-only (see module note).
+/// POST /auth/register — self-registration, gated by company settings (C6).
 pub async fn register(
     State(state): State<AppState>,
     Json(body): Json<RegisterBody>,
@@ -139,12 +152,32 @@ pub async fn register(
         return Err(ApiError::bad_request("display_name must be 1..=100 chars"));
     }
 
+    // C6 gate: the admin console's company settings decide whether
+    // self-registration is open (closes the C2 bootstrap-only note).
+    let open: bool = sqlx::query_scalar(
+        "SELECT COALESCE((SELECT registration_open FROM company_settings WHERE id = 1), true)",
+    )
+    .fetch_one(&state.pool)
+    .await?;
+    if !open {
+        return Err(ApiError::forbidden("registration is closed"));
+    }
+
     let password_hash = auth::hash_password(&body.password).map_err(ApiError::internal)?;
+    // Bootstrap seam (C6): the account matching DECK_ADMIN_EMAIL
+    // self-registers with the admin role; everyone else lands as a member.
+    let bootstrap_admin = std::env::var("DECK_ADMIN_EMAIL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .is_some_and(|a| a.eq_ignore_ascii_case(&email));
+    let role = if bootstrap_admin { "admin" } else { "member" };
     let user_id = match db::create_user_with_core_membership(
         &state.pool,
         &email,
         display_name,
         &password_hash,
+        role,
+        false,
     )
     .await
     {
@@ -164,6 +197,11 @@ pub async fn register(
         .bind(user_id)
         .execute(&state.pool)
         .await?;
+    // C6: a self-registration counts as a first login (admin console).
+    let _ = sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.pool)
+        .await;
 
     Ok(Json(token_response(&state, user_id).await?))
 }
@@ -174,20 +212,30 @@ pub async fn login(
     Json(body): Json<LoginBody>,
 ) -> Result<Json<TokenResponse>, ApiError> {
     let email = body.email.trim().to_string();
-    let row: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id, password_hash FROM users WHERE lower(email) = lower($1)")
-            .bind(&email)
-            .fetch_optional(&state.pool)
-            .await?;
-    let Some((user_id, stored_hash)) = row else {
+    let row: Option<(Uuid, String, Option<chrono::DateTime<chrono::Utc>>)> = sqlx::query_as(
+        "SELECT id, password_hash, disabled_at FROM users WHERE lower(email) = lower($1)",
+    )
+    .bind(&email)
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((user_id, stored_hash, disabled_at)) = row else {
         return Err(ApiError::unauthorized("invalid email or password"));
     };
+    // C6: disabled accounts cannot authenticate at all.
+    if disabled_at.is_some() {
+        return Err(ApiError::unauthorized("account disabled"));
+    }
     // Constant-shape failure: wrong password and unknown email are identical.
     let valid = auth::verify_password(&body.password, &stored_hash)
         .map_err(|_| ApiError::unauthorized("invalid email or password"))?;
     if !valid {
         return Err(ApiError::unauthorized("invalid email or password"));
     }
+    // C6: stamp the last login (informational for the admin console).
+    let _ = sqlx::query("UPDATE users SET last_login_at = now() WHERE id = $1")
+        .bind(user_id)
+        .execute(&state.pool)
+        .await;
     Ok(Json(token_response(&state, user_id).await?))
 }
 
@@ -197,6 +245,20 @@ pub async fn refresh(
     State(state): State<AppState>,
     Json(body): Json<RefreshBody>,
 ) -> Result<Json<TokenResponse>, ApiError> {
+    // C6: a deactivated user cannot rotate, even with a valid-looking
+    // refresh token (checked BEFORE rotating so nothing is issued).
+    let disabled: Option<bool> = sqlx::query_scalar(
+        "SELECT u.disabled_at IS NOT NULL
+         FROM refresh_tokens rt
+         JOIN users u ON u.id = rt.user_id
+         WHERE rt.token_hash = $1",
+    )
+    .bind(auth::hash_token(&body.refresh_token))
+    .fetch_optional(&state.pool)
+    .await?;
+    if disabled.unwrap_or(false) {
+        return Err(ApiError::unauthorized("account disabled"));
+    }
     let new_token = auth::rotate_refresh(&state.pool, &body.refresh_token)
         .await
         .map_err(ApiError::unauthorized)?;
@@ -278,11 +340,15 @@ mod tests {
             id: Uuid::new_v4(),
             email: "a@b.co".into(),
             display_name: "A B".into(),
+            role: "member".into(),
+            must_change_password: false,
         };
         let v = serde_json::to_value(&u).expect("serialize");
         assert_eq!(v["id"], u.id.to_string());
         assert_eq!(v["email"], "a@b.co");
         assert_eq!(v["display_name"], "A B");
+        assert_eq!(v["role"], "member");
+        assert_eq!(v["must_change_password"], false);
         let back: UserJson = serde_json::from_value(v).expect("deserialize");
         assert_eq!(back.id, u.id);
     }

@@ -11,6 +11,11 @@
 //! only, and are NEVER appended to the ring — resuming clients must never
 //! be re-delivered a "someone is typing" event, and the ring's contiguous
 //! seq-range invariant would break if seq-0 envelopes were interleaved.
+//!
+//! C6 adds a per-USER lane (`Hub::publish_user` / `subscribe_user`):
+//! user-scoped ephemerals (notification) fan out to every live connection
+//! of that user regardless of which channels the connection has joined.
+//! Like the channel ephemerals, user-lane envelopes never touch any ring.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, PoisonError};
@@ -110,9 +115,42 @@ fn fresh_channel() -> ChannelHub {
     }
 }
 
-/// The hub: one entry per channel that has ever been published to or joined.
-#[derive(Debug, Default)]
-pub struct Hub(Mutex<HashMap<Uuid, ChannelHub>>);
+/// A per-user lane (C6): an ephemeral broadcast plus the deactivation
+/// switches of the user's live connections. Single-node by design, like
+/// the channel lanes (see module docs).
+#[derive(Debug)]
+struct UserLane {
+    tx: tokio::sync::broadcast::Sender<Envelope>,
+    /// conn_id -> stop switch: `remove_user` takes ownership and signals
+    /// each connection's main loop to tear down (WS close 4403).
+    conns: HashMap<Uuid, tokio::sync::mpsc::Sender<()>>,
+}
+
+fn fresh_user_lane() -> UserLane {
+    // Capacity 1024: notification bursts are small and per-user, and the
+    // inbox (Postgres) is the truth — a lagged receiver can refetch.
+    let (tx, _) = tokio::sync::broadcast::channel(1024);
+    UserLane {
+        tx,
+        conns: HashMap::new(),
+    }
+}
+
+/// The hub: one entry per channel that has ever been published to or
+/// joined, plus one lazily created per-user lane (C6).
+pub struct Hub {
+    channels: Mutex<HashMap<Uuid, ChannelHub>>,
+    users: Mutex<HashMap<Uuid, UserLane>>,
+}
+
+impl Default for Hub {
+    fn default() -> Self {
+        Self {
+            channels: Mutex::new(HashMap::new()),
+            users: Mutex::new(HashMap::new()),
+        }
+    }
+}
 
 impl Hub {
     pub fn new() -> Self {
@@ -120,7 +158,11 @@ impl Hub {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, ChannelHub>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.channels.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_users(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, UserLane>> {
+        self.users.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Record an envelope in the channel's ring and broadcast it. Publishing
@@ -211,6 +253,64 @@ impl Hub {
             None => Ok(Vec::new()), // never had traffic: nothing to replay
             Some(ch) => ch.ring.replay_after(last_seq).ok_or(()),
         }
+    }
+
+    // ── C6: per-user lane ────────────────────────────────────────────────
+
+    /// Broadcast a USER-scoped ephemeral envelope to every live connection
+    /// of `user_id` (notification events). The lane is created lazily and
+    /// NEVER touches the per-channel rings.
+    pub fn publish_user(&self, user_id: Uuid, env: Envelope) {
+        let mut g = self.lock_users();
+        let lane = g.entry(user_id).or_insert_with(fresh_user_lane);
+        let _ = lane.tx.send(env);
+    }
+
+    /// Subscribe to a user's ephemeral lane (created on demand). A WS
+    /// connection subscribes once at auth time, before any join.
+    pub fn subscribe_user(&self, user_id: Uuid) -> tokio::sync::broadcast::Receiver<Envelope> {
+        let mut g = self.lock_users();
+        let lane = g.entry(user_id).or_insert_with(fresh_user_lane);
+        lane.tx.subscribe()
+    }
+
+    /// Register a live connection of `user_id`, handing over its stop
+    /// switch (consumed by `remove_user` to force-close on deactivation).
+    pub fn register_user_connection(
+        &self,
+        user_id: Uuid,
+        conn_id: Uuid,
+        stop: tokio::sync::mpsc::Sender<()>,
+    ) {
+        let mut g = self.lock_users();
+        let lane = g.entry(user_id).or_insert_with(fresh_user_lane);
+        lane.conns.insert(conn_id, stop);
+    }
+
+    /// Forget one connection of `user_id` (normal teardown path).
+    pub fn unregister_user_connection(&self, user_id: Uuid, conn_id: Uuid) {
+        let mut g = self.lock_users();
+        if let Some(lane) = g.get_mut(&user_id) {
+            lane.conns.remove(&conn_id);
+        }
+    }
+
+    /// Force-close every live connection of `user_id` (account
+    /// deactivation, C6): each connection's main loop receives its stop
+    /// signal and closes with 4403. Returns how many were signalled.
+    pub fn remove_user(&self, user_id: Uuid) -> usize {
+        let mut g = self.lock_users();
+        let Some(lane) = g.get_mut(&user_id) else {
+            return 0;
+        };
+        let conns = std::mem::take(&mut lane.conns);
+        let n = conns.len();
+        for (_, stop) in conns {
+            // The stop channels are capacity-1 and each connection needs at
+            // most one signal ever, so try_send IS the full semantics here.
+            let _ = stop.try_send(());
+        }
+        n
     }
 }
 
@@ -372,5 +472,62 @@ mod tests {
             !hub.user_left(Uuid::new_v4(), bob),
             "unknown channel: no-op"
         );
+    }
+
+    fn user_env(kind: &str) -> Envelope {
+        Envelope {
+            r#type: "notification".into(),
+            channel_id: Uuid::new_v4(),
+            seq: 0, // user-lane envelopes are ephemeral by construction
+            ts_ms: 0,
+            body: serde_json::json!({ "kind": kind }),
+        }
+    }
+
+    #[tokio::test]
+    async fn user_lane_reaches_only_that_user() {
+        let hub = Hub::new();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let mut rx_alice = hub.subscribe_user(alice);
+        let mut rx_bob = hub.subscribe_user(bob);
+        hub.publish_user(alice, user_env("mention"));
+        let got = rx_alice
+            .recv()
+            .await
+            .expect("alice receives her notification");
+        assert_eq!(got.r#type, "notification");
+        assert_eq!(got.seq, 0, "user-lane events carry no seq");
+        // Bob's lane is isolated: nothing crossed over.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), rx_bob.recv())
+                .await
+                .is_err(),
+            "bob must not receive alice's user-lane event"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_user_signals_every_connection_once() {
+        let hub = Hub::new();
+        let user = Uuid::new_v4();
+        let c1 = Uuid::new_v4();
+        let c2 = Uuid::new_v4();
+        let (t1, mut r1) = tokio::sync::mpsc::channel(1);
+        let (t2, mut r2) = tokio::sync::mpsc::channel(1);
+        hub.register_user_connection(user, c1, t1);
+        hub.register_user_connection(user, c2, t2);
+        assert_eq!(hub.remove_user(user), 2, "both connections signalled");
+        assert!(r1.try_recv().is_ok());
+        assert!(r2.try_recv().is_ok());
+        // The switches were consumed: a second pass signals nothing.
+        assert_eq!(hub.remove_user(user), 0);
+        // Unknown user: no-op.
+        assert_eq!(hub.remove_user(Uuid::new_v4()), 0);
+        // Normal unregistration drops the switch without signalling it.
+        let (t3, _r3) = tokio::sync::mpsc::channel(1);
+        hub.register_user_connection(user, c1, t3);
+        hub.unregister_user_connection(user, c1);
+        assert_eq!(hub.remove_user(user), 0);
     }
 }

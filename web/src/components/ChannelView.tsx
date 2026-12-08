@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
-import { Virtuoso } from "react-virtuoso";
+import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
 import type { Channel, Message, ReactionEventBody, WsFrame } from "../types";
@@ -13,6 +13,8 @@ const PAGE_SIZE = 100;
 const THREAD_PAGE_LIMIT = 100;
 /** Bounded forward-pagination loop when opening a long thread. */
 const THREAD_MAX_PAGES = 5;
+/** C6: bounded backwards paging when jumping to a focused message. */
+const FOCUS_MAX_PAGES = 5;
 // i64 max: "everything older than infinity" — the latest page via `before`.
 const SEQ_MAX = 9223372036854775807;
 
@@ -88,6 +90,7 @@ export function ChannelView({
   registerHandler,
   typingUsers,
   sendTyping,
+  focusRequest,
 }: {
   channel: Channel;
   /** user_id -> display_name (session-level directory). */
@@ -101,6 +104,8 @@ export function ChannelView({
   typingUsers: string[];
   /** C4: announce this user's typing state to the channel. */
   sendTyping: (channelId: string, on: boolean) => void;
+  /** C6: jump-to-message request (notification click); nonce re-triggers it. */
+  focusRequest?: { messageId: string; nonce: number } | null;
 }) {
   const { api, user } = useAuth();
   const [messages, setMessages] = useState<Message[]>([]);
@@ -122,6 +127,16 @@ export function ChannelView({
   const threadSeenRef = useRef<Map<string, number>>(new Map());
   /** C4: the root currently being fetched (guards against stale page sets). */
   const threadOpenRef = useRef<string | null>(null);
+  // C6: jump-to-message (notification bell / ?focus= query param).
+  const listRef = useRef<VirtuosoHandle>(null);
+  /** One-shot from the URL on mount; cleared as soon as it is consumed. */
+  const [focusTarget, setFocusTarget] = useState<string | null>(
+    () => new URLSearchParams(window.location.search).get("focus"),
+  );
+  const messagesRef = useRef<Message[]>(messages);
+  messagesRef.current = messages;
+  const hasMoreRef = useRef(hasMore);
+  hasMoreRef.current = hasMore;
 
   // Initial load: newest page. `before` is exclusive, so SEQ_MAX means
   // "everything" — the server returns the latest PAGE_SIZE oldest-first.
@@ -246,6 +261,65 @@ export function ChannelView({
       setLoadingOlder(false);
     }
   }, [api, channel.id]);
+
+  // C6: the ?focus= param is one-shot — capture it above (mount), then clean
+  // the URL so a reload does not re-jump.
+  useEffect(() => {
+    const p = new URLSearchParams(window.location.search);
+    if (p.has("focus")) {
+      p.delete("focus");
+      const qs = p.toString();
+      window.history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : ""));
+    }
+  }, []);
+
+  const cleanFocusParam = useCallback(() => {
+    const p = new URLSearchParams(window.location.search);
+    if (p.has("focus")) {
+      p.delete("focus");
+      const qs = p.toString();
+      window.history.replaceState(null, "", window.location.pathname + (qs ? `?${qs}` : ""));
+    }
+  }, []);
+
+  // C6: a notification click while this channel is already open (no remount)
+  // arrives as a focusRequest prop; route it into the same jump logic.
+  useEffect(() => {
+    if (focusRequest) setFocusTarget(focusRequest.messageId);
+  }, [focusRequest]);
+
+  // C6: jump to the focused message — page backwards (bounded) until it is
+  // inside the loaded window, then smooth-scroll to it.
+  useEffect(() => {
+    if (!focusTarget || loading) return;
+    let cancelled = false;
+    const done = () => {
+      setFocusTarget(null);
+      cleanFocusParam();
+    };
+    (async () => {
+      let idx = messagesRef.current.findIndex((m) => m.id === focusTarget);
+      if (idx < 0) {
+        for (let page = 0; page < FOCUS_MAX_PAGES && hasMoreRef.current; page += 1) {
+          if (cancelled) return;
+          await loadOlder();
+          idx = messagesRef.current.findIndex((m) => m.id === focusTarget);
+          if (idx >= 0) break;
+        }
+      }
+      if (cancelled) return;
+      if (idx >= 0) {
+        // A beat of delay lets the list finish laying out the new pages.
+        window.setTimeout(() => {
+          listRef.current?.scrollToIndex({ index: idx, align: "center", behavior: "smooth" });
+        }, 60);
+      }
+      done();
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [focusTarget, loading, loadOlder, cleanFocusParam]);
 
   // Optimistic send: append a temp row, replace with the server's copy on
   // ack (the WS echo of the same message dedupes by id), mark failed on
@@ -464,6 +538,7 @@ export function ChannelView({
               </div>
             )}
             <Virtuoso
+              ref={listRef}
               style={{ height: "100%" }}
               data={messages}
               computeItemKey={(_, m) => m.id}

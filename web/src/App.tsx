@@ -1,6 +1,7 @@
 import { useAuth } from "./auth";
 import { Shell } from "./components/Shell";
 import { LoginPage } from "./components/LoginPage";
+import { ChangePassword } from "./components/ChangePassword";
 import { LogoMark } from "./components/icons";
 
 export function App() {
@@ -18,5 +19,7 @@ export function App() {
   }
 
   if (!user) return <LoginPage />;
+  // C6: invited accounts must pick a real password before seeing the app.
+  if (user.must_change_password) return <ChangePassword />;
   return <Shell />;
 }

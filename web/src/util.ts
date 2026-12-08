@@ -26,6 +26,17 @@ export function formatTime(iso: string): string {
   return Number.isNaN(d.getTime()) ? "" : timeFmt.format(d);
 }
 
+/** C6: relative time for the notification panel ("3m", "2h", "4d"). */
+export function timeAgo(iso: string): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const s = Math.max(0, (Date.now() - d.getTime()) / 1000);
+  if (s < 60) return "now";
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}
+
 /** C5: human-readable byte sizes ("12.5 KB", "1.2 MB", "900 B"). */
 export function formatBytes(n: number): string {
   if (!Number.isFinite(n) || n < 0) return "";

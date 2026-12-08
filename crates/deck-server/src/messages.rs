@@ -175,9 +175,10 @@ fn user_from_token(state: &AppState, token: &str) -> Result<Uuid, ApiError> {
         .ok_or_else(|| ApiError::unauthorized("access token is invalid or expired"))
 }
 
-/// Permission check (C2 level: channel membership; C6 hardens with roles).
-/// 404 if the channel does not exist, 403 if the user is not a member.
-async fn ensure_member(pool: &PgPool, channel_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
+/// Permission check (C2 level: channel membership; C6 reuses this for the
+/// per-channel notification level). 404 if the channel does not exist,
+/// 403 if the user is not a member.
+pub async fn ensure_member(pool: &PgPool, channel_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
     let (exists, members): (bool, i64) = sqlx::query_as(
         "SELECT c.id IS NOT NULL, count(m.user_id)
          FROM channels c
@@ -322,6 +323,12 @@ pub async fn post_message(
         .execute(&mut *tx)
         .await?;
     }
+    // C6: mention routing in the SAME transaction — notification rows
+    // reference the message, so they roll back with it (per-channel levels
+    // and DND are applied inside; see notifications).
+    let notified =
+        crate::notifications::route_message_notifications(&mut tx, channel_id, user_id, &id, &body)
+            .await?;
     tx.commit().await?;
 
     let created_at = Utc::now();
@@ -359,6 +366,38 @@ pub async fn post_message(
                 .map_err(|_| ApiError::internal("cannot serialize message"))?,
         },
     );
+    // C6: user-scoped notification events on the USER lane (seq 0, never
+    // touches the channel ring). Published only after the commit, so no
+    // user is ever notified about a message that rolled back.
+    if !notified.is_empty() {
+        let sender_name: String =
+            sqlx::query_scalar("SELECT display_name FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(&state.pool)
+                .await?;
+        for n in &notified {
+            state.hub.publish_user(
+                n.user_id,
+                Envelope {
+                    r#type: "notification".into(),
+                    channel_id,
+                    seq: 0, // user-lane ephemeral
+                    ts_ms: created_at.timestamp_millis(),
+                    body: serde_json::json!({
+                        "notification_id": n.notification_id,
+                        "kind": n.kind.as_str(),
+                        "message_id": id,
+                        "channel_id": channel_id,
+                        "preview": crate::notifications::truncate_preview(
+                            &body,
+                            crate::notifications::PREVIEW_CHARS,
+                        ),
+                        "sender_display_name": sender_name,
+                    }),
+                },
+            );
+        }
+    }
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "message": message })),
@@ -682,6 +721,65 @@ pub async fn create_channel(
         StatusCode::CREATED,
         Json(serde_json::json!({ "channel": channel })),
     ))
+}
+
+/// POST /channels/{id}/join — add the caller to the channel (204).
+///
+/// C6: channels are joinable, not auto-joined (Slack-style); every logged-in
+/// user is a company member, so membership is the only check.
+pub async fn join_channel(
+    State(state): State<AppState>,
+    Bearer(token): Bearer,
+    Path(channel_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let user_id = user_from_token(&state, &token)?;
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1)")
+        .bind(channel_id)
+        .fetch_one(&state.pool)
+        .await?;
+    if !exists {
+        return Err(ApiError::not_found("channel not found"));
+    }
+    sqlx::query(
+        "INSERT INTO channel_members (channel_id, user_id) VALUES ($1, $2)
+         ON CONFLICT (channel_id, user_id) DO NOTHING",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .execute(&state.pool)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// POST /channels/{id}/leave — remove the caller from the channel (204).
+///
+/// Company-wide channels (team_id IS NULL — the seeded 'general' and any
+/// admin-created company channel) cannot be left: 409. Team channels can
+/// always be left, including by the last member (the channel stays; members
+/// can rejoin).
+pub async fn leave_channel(
+    State(state): State<AppState>,
+    Bearer(token): Bearer,
+    Path(channel_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let user_id = user_from_token(&state, &token)?;
+    let team_id: Option<Option<Uuid>> =
+        sqlx::query_scalar("SELECT team_id FROM channels WHERE id = $1")
+            .bind(channel_id)
+            .fetch_optional(&state.pool)
+            .await?;
+    let Some(team_id) = team_id else {
+        return Err(ApiError::not_found("channel not found"));
+    };
+    if team_id.is_none() {
+        return Err(ApiError::conflict("company-wide channels cannot be left"));
+    }
+    sqlx::query("DELETE FROM channel_members WHERE channel_id = $1 AND user_id = $2")
+        .bind(channel_id)
+        .bind(user_id)
+        .execute(&state.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// POST /channels/:id/read — advance the user's read watermark for the

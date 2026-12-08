@@ -3,18 +3,22 @@
 //! CLI entry point: `deck serve` (default) starts the HTTP server;
 //! `deck init` runs the first-run setup wizard.
 
+mod admin;
 mod app;
 mod auth;
 mod auth_api;
 mod bearer;
 mod config;
 mod db;
+mod digest;
 mod envfile;
 mod files_api;
 mod hub;
 mod init;
+mod mentions;
 mod messages;
 mod metrics;
+mod notifications;
 mod sessions;
 mod static_srv;
 mod validate;
@@ -121,6 +125,20 @@ async fn serve() -> ExitCode {
         config.files_dir.display(),
         config.max_upload_mb
     );
+
+    // C6: bundled email digest. When DECK_SMTP_URL is set, spawn the hourly
+    // digest task (first run after 60 s — see digest.rs); the task owns its
+    // own pool clone and never blocks the server. Unset = logged and off.
+    if let Some(ref smtp_url) = config.smtp_url {
+        let from = config
+            .smtp_from
+            .clone()
+            .unwrap_or_else(|| digest::default_from(smtp_url));
+        digest::spawn(pool.clone(), smtp_url.clone(), from.clone());
+        println!("email digest: hourly via {smtp_url} (from: {from})");
+    } else {
+        println!("email digest disabled (no DECK_SMTP_URL)");
+    }
 
     // Shared state: Postgres is the only durable store; hub/sessions/metrics
     // are in-memory (single node by design — multi-node later = stateless

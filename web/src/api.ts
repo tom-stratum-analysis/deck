@@ -1,13 +1,19 @@
 import type {
+  AdminTeam,
+  AdminUser,
   Channel,
+  CompanySettings,
   DirectoryUser,
   FileAttachment,
   Message,
   MessagePage,
+  NotificationList,
+  NotifyLevel,
   ReactionResult,
   ThreadPage,
   TokenPair,
   User,
+  UserSettings,
 } from "./types";
 
 /**
@@ -99,6 +105,25 @@ export class Api {
     init: JsonInit | undefined = undefined,
     retried = false,
   ): Promise<T> {
+    const res = await this.raw(path, init, retried);
+    return (await res.json()) as T;
+  }
+
+  /** C6: same 401 contract as `request`, but the response has no body (204). */
+  private async requestVoid(
+    path: string,
+    init: JsonInit | undefined = undefined,
+    retried = false,
+  ): Promise<void> {
+    await this.raw(path, init, retried);
+  }
+
+  /** Shared fetch path: bearer auth + one 401-rotation retry. */
+  private async raw(
+    path: string,
+    init: JsonInit | undefined = undefined,
+    retried = false,
+  ): Promise<Response> {
     const headers = new Headers(init?.headers);
     const token = this.hooks.accessToken();
     if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -114,13 +139,13 @@ export class Api {
         this.hooks.onSessionLost();
         throw new ApiError(401, "session expired");
       }
-      return this.request<T>(path, init, true);
+      return this.raw(path, init, true);
     }
     if (!res.ok) {
       if (res.status === 401) this.hooks.onSessionLost();
       throw await ApiError.from(res);
     }
-    return (await res.json()) as T;
+    return res;
   }
 
   /**
@@ -323,6 +348,139 @@ export class Api {
       method: "DELETE",
       json: { emoji },
     });
+  }
+
+  // ── C6: notifications ──────────────────────────────────────────────────
+
+  /**
+   * C6: the user's notification inbox. `unread`: 'true' | 'false' | 'all'
+   * (default 'all'); `limit` is capped at 100 server-side.
+   */
+  async listNotifications(
+    opts: { unread?: "true" | "false" | "all"; limit?: number } = {},
+  ): Promise<NotificationList> {
+    const params = new URLSearchParams();
+    params.set("unread", opts.unread ?? "all");
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    return this.request<NotificationList>(`/me/notifications?${params.toString()}`);
+  }
+
+  /** C6: mark one or all notifications read (204, no body). */
+  async markNotificationsRead(payload: { ids?: number[]; all?: boolean }): Promise<void> {
+    const json: Record<string, unknown> = {};
+    if (payload.ids && payload.ids.length > 0) json.ids = payload.ids;
+    if (payload.all) json.all = true;
+    await this.requestVoid("/me/notifications/read", { method: "POST", json });
+  }
+
+  /** C6: the user's DND / digest settings. */
+  async getSettings(): Promise<UserSettings> {
+    return this.request<UserSettings>("/me/settings");
+  }
+
+  /** C6: update settings (full object — omitted fields reset to null/false). */
+  async updateSettings(s: UserSettings): Promise<UserSettings> {
+    return this.request<UserSettings>("/me/settings", { method: "PUT", json: s });
+  }
+
+  /** C6: the caller's effective level for a channel (default 'always'). */
+  async getChannelNotify(channelId: string): Promise<NotifyLevel> {
+    const v = await this.request<{ level: NotifyLevel }>(`/channels/${channelId}/notify`);
+    return v.level;
+  }
+
+  /** C6: set the caller's notification level for a channel. */
+  async setChannelNotify(channelId: string, level: NotifyLevel): Promise<void> {
+    await this.request<{ level: NotifyLevel }>(`/channels/${channelId}/notify`, {
+      method: "PUT",
+      json: { level },
+    });
+  }
+
+  /**
+   * C6: forced password change. Returns a fresh token pair — ALL other
+   * sessions are invalidated server-side, so this pair is adopted locally.
+   */
+  async changePassword(current_password: string, new_password: string): Promise<TokenPair> {
+    return this.request<TokenPair>("/me/password", {
+      method: "POST",
+      json: { current_password, new_password },
+    });
+  }
+
+  // ── C6: channel join / leave ───────────────────────────────────────────
+
+  /** C6: join a channel (204). Membership is the only check — every user is
+   * a company member. */
+  async joinChannel(channelId: string): Promise<void> {
+    await this.requestVoid(`/channels/${channelId}/join`, { method: "POST" });
+  }
+
+  /** C6: leave a channel (204). Company-wide channels are 409. */
+  async leaveChannel(channelId: string): Promise<void> {
+    await this.requestVoid(`/channels/${channelId}/leave`, { method: "POST" });
+  }
+
+  // ── C6: admin console (admin-role-gated server-side) ───────────────────
+
+  async adminUsers(q?: string): Promise<AdminUser[]> {
+    const params = new URLSearchParams();
+    if (q) params.set("q", q);
+    const qs = params.toString();
+    const v = await this.request<{ users: AdminUser[] }>(`/admin/users${qs ? `?${qs}` : ""}`);
+    return v.users;
+  }
+
+  /** C6: invite — the temp password is shown to the admin ONCE. */
+  async inviteUser(body: {
+    email: string;
+    display_name: string;
+    role?: "member" | "admin";
+  }): Promise<{ user: User; temp_password: string }> {
+    return this.request<{ user: User; temp_password: string }>("/admin/users", {
+      method: "POST",
+      json: body,
+    });
+  }
+
+  async deactivateUser(userId: string): Promise<void> {
+    await this.requestVoid(`/admin/users/${userId}/deactivate`, { method: "POST" });
+  }
+
+  async enableUser(userId: string): Promise<void> {
+    await this.requestVoid(`/admin/users/${userId}/enable`, { method: "POST" });
+  }
+
+  async setUserRole(userId: string, role: "member" | "admin"): Promise<void> {
+    await this.request<Record<string, never>>(`/admin/users/${userId}/role`, {
+      method: "POST",
+      json: { role },
+    });
+  }
+
+  async adminTeams(): Promise<AdminTeam[]> {
+    const v = await this.request<{ teams: AdminTeam[] }>("/admin/teams");
+    return v.teams;
+  }
+
+  async createTeam(body: {
+    name: string;
+    member_ids: string[];
+    admin_ids: string[];
+  }): Promise<AdminTeam> {
+    const v = await this.request<{ team: AdminTeam }>("/admin/teams", {
+      method: "POST",
+      json: body,
+    });
+    return v.team;
+  }
+
+  async getCompanySettings(): Promise<CompanySettings> {
+    return this.request<CompanySettings>("/admin/settings");
+  }
+
+  async updateCompanySettings(patch: Partial<CompanySettings>): Promise<CompanySettings> {
+    return this.request<CompanySettings>("/admin/settings", { method: "PUT", json: patch });
   }
 
   /** Login (no bearer needed; no 401 retry). */

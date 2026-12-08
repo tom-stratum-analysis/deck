@@ -1,0 +1,640 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { ApiError } from "../api";
+import { useAuth } from "../auth";
+import type { AdminTeam, AdminUser, CompanySettings } from "../types";
+import { CopyIcon, ShieldIcon } from "./icons";
+
+type Tab = "users" | "teams" | "settings";
+
+/** Shared small badge. */
+function Badge({ tone, children }: { tone: "brand" | "neutral" | "danger"; children: string }) {
+  const cls =
+    tone === "brand"
+      ? "border-brand-500/30 bg-brand-900/40 text-brand-300"
+      : tone === "danger"
+        ? "border-danger-400/30 bg-danger-400/10 text-danger-300"
+        : "border-shell-600/50 bg-shell-800 text-ink-500";
+  return (
+    <span className={`rounded-full border px-2 py-px text-[10px] font-semibold tracking-wide ${cls}`}>
+      {children}
+    </span>
+  );
+}
+
+function ErrorNote({ msg }: { msg: string | null }) {
+  if (!msg) return null;
+  return <p className="text-xs text-danger-300">{msg}</p>;
+}
+
+const th = "px-3 py-2 text-left text-[10px] font-semibold tracking-wider text-ink-700 uppercase";
+const td = "px-3 py-2 text-sm text-ink-300";
+const input =
+  "w-full rounded-lg border border-shell-600/60 bg-shell-800 px-3 py-2 text-sm text-ink-100 placeholder:text-ink-700 focus:border-brand-500/60 focus:outline-none";
+const primaryBtn =
+  "rounded-lg bg-brand-500 px-3 py-1.5 text-xs font-semibold text-shell-950 transition-colors hover:bg-brand-400 disabled:opacity-50";
+const ghostBtn =
+  "rounded-md px-2 py-1 text-[11px] text-ink-500 transition-colors hover:bg-shell-750 hover:text-ink-300 disabled:cursor-default disabled:opacity-40";
+
+function fmtWhen(iso: string | null): string {
+  if (!iso) return "never";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? "never" : d.toLocaleString();
+}
+
+// ── Users tab ─────────────────────────────────────────────────────────────
+
+function UsersTab() {
+  const { api, user } = useAuth();
+  const [q, setQ] = useState("");
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Invite form
+  const [invEmail, setInvEmail] = useState("");
+  const [invName, setInvName] = useState("");
+  const [invRole, setInvRole] = useState<"member" | "admin">("member");
+  const [inviting, setInviting] = useState(false);
+  const [invError, setInvError] = useState<string | null>(null);
+  const [invResult, setInvResult] = useState<{ email: string; name: string; tempPassword: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  /** Bumped after mutations to re-run the (debounced) fetch. */
+  const [nonce, setNonce] = useState(0);
+
+  // Debounced search (300 ms); also the initial load (empty query) and
+  // post-mutation refreshes (via nonce).
+  useEffect(() => {
+    let cancelled = false;
+    const t = window.setTimeout(() => {
+      setLoading(true);
+      setError(null);
+      api
+        .adminUsers(q.trim() || undefined)
+        .then((u) => {
+          if (!cancelled) setUsers(u);
+        })
+        .catch((e) => {
+          if (!cancelled) setError(e instanceof ApiError ? e.message : "Could not load users.");
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(t);
+    };
+  }, [q, api, nonce]);
+
+  const invite = async (e: FormEvent) => {
+    e.preventDefault();
+    setInviting(true);
+    setInvError(null);
+    setInvResult(null);
+    setCopied(false);
+    try {
+      const res = await api.inviteUser({
+        email: invEmail.trim(),
+        display_name: invName.trim(),
+        role: invRole,
+      });
+      setInvResult({ email: invEmail.trim(), name: invName.trim(), tempPassword: res.temp_password });
+      setInvEmail("");
+      setInvName("");
+      setInvRole("member");
+      setNonce((n) => n + 1);
+    } catch (err) {
+      setInvError(err instanceof ApiError ? err.message : "Invite failed.");
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const act = async (fn: () => Promise<void>, id: string) => {
+    setBusyId(id);
+    setError(null);
+    try {
+      await fn();
+      setNonce((n) => n + 1);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Action failed.");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* Invite */}
+      <form
+        onSubmit={(e) => void invite(e)}
+        className="rounded-xl border border-shell-600/40 bg-shell-850 p-4"
+      >
+        <h3 className="mb-3 text-xs font-semibold tracking-wider text-ink-500 uppercase">
+          Invite a user
+        </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={invEmail}
+            onChange={(e) => setInvEmail(e.target.value)}
+            placeholder="email@example.com"
+            type="email"
+            required
+            className={`${input} max-w-[220px]`}
+          />
+          <input
+            value={invName}
+            onChange={(e) => setInvName(e.target.value)}
+            placeholder="Display name"
+            required
+            className={`${input} max-w-[180px]`}
+          />
+          <select
+            value={invRole}
+            onChange={(e) => setInvRole(e.target.value === "admin" ? "admin" : "member")}
+            className={`${input} max-w-[110px]`}
+            aria-label="Role"
+          >
+            <option value="member">member</option>
+            <option value="admin">admin</option>
+          </select>
+          <button type="submit" disabled={inviting} className={primaryBtn}>
+            {inviting ? "Inviting…" : "Invite"}
+          </button>
+        </div>
+        <ErrorNote msg={invError} />
+        {invResult && (
+          <div className="mt-3 rounded-lg border border-brand-500/30 bg-brand-900/30 p-3">
+            <p className="text-xs text-ink-300">
+              <span className="font-semibold text-ink-100">{invResult.name}</span> (
+              {invResult.email}) is invited. Share this temporary password — it is
+              shown only once:
+            </p>
+            <div className="mt-2 flex items-center gap-2">
+              <code className="rounded-md bg-shell-950 px-3 py-1.5 font-mono text-sm tracking-wider text-brand-300 select-all">
+                {invResult.tempPassword}
+              </code>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard
+                    .writeText(invResult.tempPassword)
+                    .then(() => {
+                      setCopied(true);
+                      window.setTimeout(() => setCopied(false), 1500);
+                    })
+                    .catch(() => setCopied(false));
+                }}
+                className={`${ghostBtn} flex items-center gap-1`}
+              >
+                <CopyIcon className="h-3.5 w-3.5" />
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
+          </div>
+        )}
+      </form>
+
+      {/* Directory */}
+      <div>
+        <input
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="Search by name or email…"
+          className={`${input} mb-3 max-w-sm`}
+          aria-label="Search users"
+        />
+        <ErrorNote msg={error} />
+        <div className="overflow-x-auto rounded-xl border border-shell-600/40">
+          <table className="w-full border-collapse">
+            <thead className="bg-shell-850">
+              <tr>
+                <th className={th}>Name</th>
+                <th className={th}>Email</th>
+                <th className={th}>Role</th>
+                <th className={th}>Status</th>
+                <th className={th}>Last login</th>
+                <th className={`${th} text-right`}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading && (
+                <tr>
+                  <td colSpan={6} className="px-3 py-6 text-center text-xs text-ink-700">
+                    Loading…
+                  </td>
+                </tr>
+              )}
+              {!loading && users.length === 0 && (
+                <tr>
+                  <td colSpan={6} className="px-3 py-6 text-center text-xs text-ink-700">
+                    No users match.
+                  </td>
+                </tr>
+              )}
+              {users.map((u, i) => {
+                const self = u.id === user?.id;
+                const disabled = u.disabled_at !== null;
+                return (
+                  <tr
+                    key={u.id}
+                    className={`border-t border-shell-600/20 transition-colors hover:bg-shell-750/60 ${
+                      i % 2 === 1 ? "bg-shell-850/50" : ""
+                    }`}
+                  >
+                    <td className={td}>
+                      <span className="font-medium text-ink-100">{u.display_name}</span>
+                      {self && (
+                        <span className="ml-1.5 text-[10px] text-ink-700">(you)</span>
+                      )}
+                    </td>
+                    <td className={`${td} text-ink-500`}>{u.email}</td>
+                    <td className={td}>
+                      <Badge tone={u.role === "admin" ? "brand" : "neutral"}>{u.role}</Badge>
+                    </td>
+                    <td className={td}>
+                      <Badge tone={disabled ? "danger" : "brand"}>
+                        {disabled ? "disabled" : "active"}
+                      </Badge>
+                      {u.must_change_password && (
+                        <span className="ml-1.5 text-[10px] text-warn-300">
+                          must set password
+                        </span>
+                      )}
+                    </td>
+                    <td className={`${td} text-ink-500`}>{fmtWhen(u.last_login_at)}</td>
+                    <td className={`${td} text-right whitespace-nowrap`}>
+                      {!self && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() =>
+                              void act(
+                                () =>
+                                  api.setUserRole(
+                                    u.id,
+                                    u.role === "admin" ? "member" : "admin",
+                                  ),
+                                    u.id,
+                              )
+                            }
+                            className={ghostBtn}
+                            title={u.role === "admin" ? "Demote to member" : "Promote to admin"}
+                          >
+                            {u.role === "admin" ? "Demote" : "Promote"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyId !== null}
+                            onClick={() =>
+                              void act(
+                                () =>
+                                  disabled
+                                    ? api.enableUser(u.id)
+                                    : api.deactivateUser(u.id),
+                                u.id,
+                              )
+                            }
+                            className={`${ghostBtn} ${disabled ? "text-brand-300" : "text-danger-300"}`}
+                          >
+                            {disabled ? "Enable" : "Deactivate"}
+                          </button>
+                        </>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Teams tab ─────────────────────────────────────────────────────────────
+
+function TeamsTab() {
+  const { api } = useAuth();
+  const [teams, setTeams] = useState<AdminTeam[]>([]);
+  const [users, setUsers] = useState<AdminUser[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+
+  const [name, setName] = useState("");
+  const [memberIds, setMemberIds] = useState<ReadonlySet<string>>(new Set());
+  const [adminIds, setAdminIds] = useState<ReadonlySet<string>>(new Set());
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+
+  const load = useCallback(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    Promise.all([api.adminTeams(), api.adminUsers()])
+      .then(([t, u]) => {
+        if (cancelled) return;
+        setTeams(t);
+        setUsers(u);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof ApiError ? e.message : "Could not load teams.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  useEffect(() => load(), [load]);
+
+  const toggle = (set: ReadonlySet<string>, id: string): Set<string> => {
+    const next = new Set(set);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  };
+
+  const create = async (e: FormEvent) => {
+    e.preventDefault();
+    // An admin is always also a member (server enforces the subset too).
+    const members = new Set<string>(memberIds);
+    for (const a of adminIds) members.add(a);
+    if (name.trim() === "" || members.size === 0) {
+      setCreateError("Give the team a name and pick at least one member.");
+      return;
+    }
+    setCreating(true);
+    setCreateError(null);
+    try {
+      await api.createTeam({
+        name: name.trim(),
+        member_ids: [...members],
+        admin_ids: [...adminIds],
+      });
+      setName("");
+      setMemberIds(new Set());
+      setAdminIds(new Set());
+      load();
+    } catch (err) {
+      setCreateError(err instanceof ApiError ? err.message : "Could not create the team.");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const selectable = users.filter((u) => u.disabled_at === null);
+
+  return (
+    <div className="flex flex-col gap-5">
+      <div className="rounded-xl border border-shell-600/40 bg-shell-850">
+        <div className="border-b border-shell-600/30 px-4 py-2.5">
+          <h3 className="text-xs font-semibold tracking-wider text-ink-500 uppercase">Teams</h3>
+        </div>
+        <ErrorNote msg={error} />
+        {loading && <p className="px-4 py-5 text-xs text-ink-700">Loading…</p>}
+        {!loading && teams.length === 0 && (
+          <p className="px-4 py-5 text-xs text-ink-700">
+            No teams yet — the company-wide 'general' channel always exists.
+          </p>
+        )}
+        <table className="w-full border-collapse">
+          <tbody>
+            {teams.map((t, i) => (
+              <tr
+                key={t.id}
+                className={`border-t border-shell-600/20 first:border-t-0 hover:bg-shell-750/60 ${
+                  i % 2 === 1 ? "bg-shell-800/40" : ""
+                }`}
+              >
+                <td className={td}>
+                  <span className="font-medium text-ink-100">{t.name}</span>
+                </td>
+                <td className={`${td} text-right text-ink-500`}>
+                  {t.member_count} member{t.member_count === 1 ? "" : "s"}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+
+      <form
+        onSubmit={(e) => void create(e)}
+        className="rounded-xl border border-shell-600/40 bg-shell-850 p-4"
+      >
+        <h3 className="mb-3 text-xs font-semibold tracking-wider text-ink-500 uppercase">
+          Create a team
+        </h3>
+        <input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="Team name"
+          className={`${input} mb-3 max-w-sm`}
+        />
+        <p className="mb-2 text-[11px] text-ink-700">
+          Members (checkbox), team admins (shield — admins are always members):
+        </p>
+        <div className="mb-3 flex max-h-52 flex-col gap-0.5 overflow-y-auto rounded-lg border border-shell-600/40 bg-shell-900/60 p-2">
+          {selectable.map((u) => (
+            <label
+              key={u.id}
+              className="flex cursor-pointer items-center gap-3 rounded-md px-2 py-1 text-sm text-ink-300 hover:bg-shell-750"
+            >
+              <input
+                type="checkbox"
+                checked={memberIds.has(u.id)}
+                onChange={() => {
+                  const next = toggle(memberIds, u.id);
+                  setMemberIds(next);
+                  if (!next.has(u.id)) setAdminIds(toggle(toggle(adminIds, u.id), u.id));
+                }}
+                className="h-3.5 w-3.5 accent-teal-500"
+              />
+              <span className="min-w-0 flex-1 truncate">{u.display_name}</span>
+              <input
+                type="checkbox"
+                checked={adminIds.has(u.id)}
+                disabled={!memberIds.has(u.id)}
+                onChange={() => setAdminIds(toggle(adminIds, u.id))}
+                title="Team admin"
+                className="h-3.5 w-3.5 accent-teal-500 disabled:opacity-30"
+              />
+            </label>
+          ))}
+          {selectable.length === 0 && (
+            <p className="px-2 py-3 text-xs text-ink-700">No active users to add.</p>
+          )}
+        </div>
+        <ErrorNote msg={createError} />
+        <button type="submit" disabled={creating} className={primaryBtn}>
+          {creating ? "Creating…" : "Create team"}
+        </button>
+      </form>
+    </div>
+  );
+}
+
+// ── Settings tab ──────────────────────────────────────────────────────────
+
+function SettingsTab() {
+  const { api } = useAuth();
+  const [name, setName] = useState("");
+  const [regOpen, setRegOpen] = useState(true);
+  const [maxMb, setMaxMb] = useState("50");
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getCompanySettings()
+      .then((s: CompanySettings) => {
+        if (cancelled) return;
+        setName(s.company_name);
+        setRegOpen(s.registration_open);
+        setMaxMb(String(s.max_upload_mb));
+      })
+      .catch((e) => {
+        if (!cancelled)
+          setError(e instanceof ApiError ? e.message : "Could not load settings.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
+
+  const save = async () => {
+    const mb = Number(maxMb);
+    if (!Number.isInteger(mb) || mb < 1 || mb > 1024) {
+      setError("Max upload must be a whole number between 1 and 1024 (MB).");
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      await api.updateCompanySettings({
+        company_name: name.trim() || "Company",
+        registration_open: regOpen,
+        max_upload_mb: mb,
+      });
+      setSaved(true);
+      window.setTimeout(() => setSaved(false), 1500);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Could not save settings.");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (loading) return <p className="py-6 text-xs text-ink-700">Loading…</p>;
+
+  return (
+    <div className="max-w-md rounded-xl border border-shell-600/40 bg-shell-850 p-4">
+      <div className="flex flex-col gap-4">
+        <label className="block text-sm text-ink-300">
+          <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-ink-700 uppercase">
+            Company name
+          </span>
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            className={input}
+          />
+        </label>
+        <label className="flex cursor-pointer items-center justify-between text-sm text-ink-300">
+          <span>
+            Registration open
+            <span className="block text-[11px] text-ink-700">
+              When off, POST /auth/register is rejected with 403
+            </span>
+          </span>
+          <input
+            type="checkbox"
+            checked={regOpen}
+            onChange={(e) => setRegOpen(e.target.checked)}
+            className="h-4 w-4 accent-teal-500"
+          />
+        </label>
+        <label className="block text-sm text-ink-300">
+          <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-ink-700 uppercase">
+            Max upload (MB)
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={1024}
+            value={maxMb}
+            onChange={(e) => setMaxMb(e.target.value)}
+            className={`${input} max-w-[140px]`}
+          />
+        </label>
+        <ErrorNote msg={error} />
+        <div className="flex items-center justify-end gap-3 border-t border-shell-600/30 pt-3">
+          {saved && <span className="text-xs text-brand-300">Saved</span>}
+          <button
+            type="button"
+            onClick={() => void save()}
+            disabled={saving}
+            className={primaryBtn}
+          >
+            {saving ? "Saving…" : "Save"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ── Console ───────────────────────────────────────────────────────────────
+
+/**
+ * C6: admin console — Users (invite / role / status), Teams (create + list),
+ * and company Settings. Only rendered when user.role === 'admin'; the server
+ * 403s every /admin route for anyone else.
+ */
+export function AdminConsole() {
+  const [tab, setTab] = useState<Tab>("users");
+  const tabBtn = (t: Tab, label: string) => (
+    <button
+      type="button"
+      onClick={() => setTab(t)}
+      className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+        tab === t
+          ? "bg-shell-700/80 text-ink-100"
+          : "text-ink-500 hover:bg-shell-750 hover:text-ink-300"
+      }`}
+    >
+      {label}
+    </button>
+  );
+
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-shell-900">
+      <header className="flex h-14 shrink-0 items-center gap-3 border-b border-shell-600/30 px-4">
+        <ShieldIcon className="h-4.5 w-4.5 shrink-0 text-brand-300" />
+        <h1 className="text-[15px] font-semibold tracking-wide text-ink-100">Admin</h1>
+        <nav className="ml-6 flex items-center gap-1">
+          {tabBtn("users", "Users")}
+          {tabBtn("teams", "Teams")}
+          {tabBtn("settings", "Settings")}
+        </nav>
+      </header>
+      <div className="min-h-0 flex-1 overflow-y-auto p-5">
+        {tab === "users" && <UsersTab />}
+        {tab === "teams" && <TeamsTab />}
+        {tab === "settings" && <SettingsTab />}
+      </div>
+    </div>
+  );
+}

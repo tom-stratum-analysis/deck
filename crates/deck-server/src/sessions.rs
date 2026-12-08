@@ -70,6 +70,22 @@ impl Sessions {
         drop_token(&mut g, token).is_some()
     }
 
+    /// Revoke EVERY access token of `user_id` (deactivation, password
+    /// change — C6). Returns how many tokens were removed.
+    pub fn revoke_user(&self, user_id: Uuid) -> usize {
+        let mut g = self.lock();
+        let dead: Vec<String> = g
+            .tokens
+            .iter()
+            .filter(|(_, entry)| entry.0 == user_id)
+            .map(|(t, _)| t.clone())
+            .collect();
+        for t in &dead {
+            g.tokens.remove(t);
+        }
+        dead.len()
+    }
+
     /// Drop all expired tokens; returns how many were removed.
     pub fn evict_expired(&self) -> usize {
         let mut g = self.lock();
@@ -137,5 +153,20 @@ mod tests {
         assert!(s.revoke(&t));
         assert_eq!(s.lookup(&t), None);
         assert!(!s.revoke(&t), "second revoke is a no-op");
+    }
+
+    #[test]
+    fn revoke_user_drops_only_that_users_tokens() {
+        let s = Sessions::new();
+        let alice = Uuid::new_v4();
+        let bob = Uuid::new_v4();
+        let a1 = s.issue(alice);
+        let a2 = s.issue(alice);
+        let b1 = s.issue(bob);
+        assert_eq!(s.revoke_user(alice), 2, "both of alice's tokens");
+        assert_eq!(s.lookup(&a1), None);
+        assert_eq!(s.lookup(&a2), None);
+        assert_eq!(s.lookup(&b1), Some(bob), "other users are untouched");
+        assert_eq!(s.revoke_user(alice), 0, "second pass is a no-op");
     }
 }
