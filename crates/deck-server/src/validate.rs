@@ -81,6 +81,17 @@ pub fn postgres_password(s: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Validate the upload size cap (DECK_MAX_UPLOAD_MB): a whole number of MiB
+/// >= 1. Zero would silently disable the cap; overflow is a config error.
+pub fn max_upload_mb(s: &str) -> Result<u64, String> {
+    match s.trim().parse::<u64>() {
+        Ok(v) if v >= 1 => Ok(v),
+        _ => Err(format!(
+            "DECK_MAX_UPLOAD_MB must be a whole number of MiB >= 1, got {s:?}"
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,5 +162,19 @@ mod tests {
         assert!(postgres_password("short").is_err());
         assert!(postgres_password("CHANGE_ME").is_err());
         assert!(postgres_password("s3cret-value").is_ok());
+    }
+
+    #[test]
+    fn max_upload_mb_rules() {
+        assert_eq!(max_upload_mb("50").unwrap(), 50);
+        assert_eq!(max_upload_mb(" 1 ").unwrap(), 1);
+        assert!(max_upload_mb("0").is_err(), "zero would disable the cap");
+        assert!(max_upload_mb("abc").is_err());
+        assert!(max_upload_mb("1.5").is_err());
+        assert!(max_upload_mb("-4").is_err());
+        assert!(
+            max_upload_mb("99999999999999999999999").is_err(),
+            "overflow"
+        );
     }
 }

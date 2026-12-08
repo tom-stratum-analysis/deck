@@ -24,6 +24,7 @@ use tower_http::services::{ServeDir, ServeFile};
 const API_PREFIXES: &[&str] = &[
     "/auth",
     "/channels",
+    "/files",
     "/me",
     "/users",
     "/ws",
@@ -218,6 +219,9 @@ mod tests {
                 hub: Arc::new(Hub::new()),
                 sessions: Arc::new(Sessions::new()),
                 metrics: Arc::new(Metrics::new()),
+                // C5 fields: healthz never touches the filesystem.
+                files_dir: std::env::temp_dir().join("deck-static-test-files"),
+                max_upload_mb: 50,
             }
         }
 

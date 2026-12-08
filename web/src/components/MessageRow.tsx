@@ -1,7 +1,8 @@
-import type { Message } from "../types";
-import { formatTime } from "../util";
+import type { FileAttachment, Message } from "../types";
+import { useAuth } from "../auth";
+import { formatBytes, formatTime } from "../util";
 import { Avatar } from "./Avatar";
-import { ThreadIcon } from "./icons";
+import { DocIcon, ThreadIcon } from "./icons";
 
 /** C4: hover quick-reaction bar (fixed set; an emoji picker is C8 polish). */
 export const QUICK_REACTIONS = ["👍", "👏", "❤️", "👀", "🎉", "✅"];
@@ -37,6 +38,41 @@ export function MessageRow({
 }) {
   const reactions = message.reactions ?? [];
   const isRoot = message.thread_root_id === null;
+  const files = message.files ?? [];
+  const { getAccessToken } = useAuth();
+
+  // C5: media URLs carry the session token as a query param (the same
+  // credential the WS client sends — <img>/<a> tags cannot attach an
+  // Authorization header). Bearer fetch is used for downloads instead,
+  // which also gives us the original filename for a.download.
+  function mediaUrl(f: FileAttachment): string {
+    const t = getAccessToken();
+    return t ? `${f.url}?access_token=${encodeURIComponent(t)}` : f.url;
+  }
+
+  async function downloadFile(f: FileAttachment): Promise<void> {
+    // Bearer header on fetch (img src can't send headers); the blob lets
+    // a.download honor the original file name.
+    const t = getAccessToken();
+    try {
+      const res = await fetch(f.url, {
+        headers: t ? { Authorization: `Bearer ${t}` } : undefined,
+      });
+      if (!res.ok) return;
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = f.name;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      // network failure: the user can retry the click
+    }
+  }
+
   return (
     <div className="group relative flex gap-3 px-4 py-1.5 transition-colors hover:bg-shell-850/70">
       <Avatar id={message.user_id} name={authorName} />
@@ -57,6 +93,50 @@ export function MessageRow({
         >
           {message.body}
         </p>
+        {/* C5: attachments after the body — images inline (token in URL),
+            everything else a compact chip that downloads via Bearer fetch. */}
+        {files.length > 0 && (
+          <div className="mt-1.5 flex flex-wrap gap-1.5">
+            {files.map((f) =>
+              f.content_type.startsWith("image/") ? (
+                <a
+                  key={f.id}
+                  href={mediaUrl(f)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={`${f.name} — open full size`}
+                  className="block"
+                >
+                  <img
+                    src={mediaUrl(f)}
+                    alt={f.name}
+                    loading="lazy"
+                    className="max-h-[300px] max-w-[320px] cursor-pointer rounded-lg border border-shell-600/40 object-cover"
+                  />
+                </a>
+              ) : (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void downloadFile(f);
+                  }}
+                  title={`Download ${f.name}`}
+                  className="flex max-w-[280px] min-w-0 items-center gap-2 rounded-lg border border-shell-600/50 bg-shell-800 px-2.5 py-2 text-left transition-colors hover:border-brand-400/40 hover:bg-shell-750"
+                >
+                  <DocIcon className="h-5 w-5 shrink-0 text-ink-500" />
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-xs font-medium text-ink-200">{f.name}</span>
+                    <span className="block text-[11px] tabular-nums text-ink-700">
+                      {formatBytes(f.size)}
+                    </span>
+                  </span>
+                </button>
+              ),
+            )}
+          </div>
+        )}
         {reactions.length > 0 && (
           <div className="mt-1 flex flex-wrap items-center gap-1">
             {reactions.map((r) => {

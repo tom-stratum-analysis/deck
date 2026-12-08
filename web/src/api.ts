@@ -1,6 +1,7 @@
 import type {
   Channel,
   DirectoryUser,
+  FileAttachment,
   Message,
   MessagePage,
   ReactionResult,
@@ -179,12 +180,100 @@ export class Api {
     return this.request<MessagePage>(`/channels/${channelId}/messages?${params.toString()}`);
   }
 
-  async postMessage(channelId: string, body: string, threadRootId?: string): Promise<Message> {
+  async postMessage(
+    channelId: string,
+    body: string,
+    threadRootId?: string,
+    /** C5: uploaded file ids to attach (display order). */
+    fileIds?: string[],
+  ): Promise<Message> {
     const v = await this.request<{ message: Message }>(`/channels/${channelId}/messages`, {
       method: "POST",
-      json: threadRootId ? { body, thread_root_id: threadRootId } : { body },
+      json: {
+        body,
+        ...(threadRootId ? { thread_root_id: threadRootId } : {}),
+        ...(fileIds && fileIds.length > 0 ? { file_ids: fileIds } : {}),
+      },
     });
     return v.message;
+  }
+
+  /**
+   * C5: multipart upload with byte-level progress. fetch() cannot report
+   * upload progress, hence XMLHttpRequest — the same 401 contract as the
+   * fetch path (rotate once, retry exactly once); `abort` cancels in flight.
+   */
+  uploadFile(
+    file: File,
+    onProgress: (fraction: number) => void,
+  ): { promise: Promise<FileAttachment>; abort: () => void } {
+    let current: XMLHttpRequest | null = null;
+    const attempt = (token: string): Promise<FileAttachment> =>
+      new Promise((resolve, reject) => {
+        const fd = new FormData();
+        // The server derives the on-disk path from the sha256; the `name`
+        // part is display metadata only (sanitized server-side).
+        fd.append("file", file, file.name);
+        fd.append("name", file.name);
+        if (file.type) fd.append("content_type", file.type);
+        const x = new XMLHttpRequest();
+        current = x;
+        x.open("POST", "/files");
+        x.setRequestHeader("Authorization", `Bearer ${token}`);
+        x.upload.onprogress = (e) => {
+          if (e.lengthComputable) onProgress(e.loaded / e.total);
+        };
+        x.onload = () => {
+          if (x.status >= 200 && x.status < 300) {
+            try {
+              const v = JSON.parse(x.responseText) as { file: FileAttachment };
+              resolve(v.file);
+            } catch (err) {
+              reject(err);
+            }
+          } else if (x.status === 401) {
+            reject(new ApiError(401, "unauthorized"));
+          } else {
+            let msg = `upload failed (HTTP ${x.status})`;
+            try {
+              const v = JSON.parse(x.responseText) as { error?: unknown };
+              if (typeof v.error === "string" && v.error.length > 0) msg = v.error;
+            } catch {
+              // non-JSON body — keep the status text
+            }
+            reject(new ApiError(x.status, msg));
+          }
+        };
+        x.onerror = () => reject(new ApiError(0, "network error during upload"));
+        x.onabort = () => reject(new ApiError(0, "upload cancelled"));
+        x.send(fd);
+      });
+    const promise = (async (): Promise<FileAttachment> => {
+      const token = this.hooks.accessToken();
+      if (!token) throw new ApiError(401, "not signed in");
+      try {
+        return await attempt(token);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401 && err.message === "unauthorized") {
+          try {
+            await this.refresh();
+          } catch {
+            this.hooks.onSessionLost();
+            throw new ApiError(401, "session expired");
+          }
+          const fresh = this.hooks.accessToken();
+          if (!fresh) throw new ApiError(401, "not signed in");
+          return attempt(fresh);
+        }
+        throw err;
+      }
+    })();
+    return {
+      promise,
+      abort: () => {
+        current?.abort();
+      },
+    };
   }
 
   /**

@@ -20,6 +20,10 @@ crates/deck-server/src/auth_api.rs email
 # no real addresses.
 crates/deck-server/tests/db.rs email
 
+# files_api.rs unit-test fixtures: synthetic path strings only (no real users
+# or machines), used to exercise filename sanitization.
+crates/deck-server/src/files_api.rs localpath
+
 # The scanner and its allowlist contain the literal patterns.
 scripts/scan.sh secret
 scripts/scan.sh network

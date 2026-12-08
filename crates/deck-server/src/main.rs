@@ -10,6 +10,7 @@ mod bearer;
 mod config;
 mod db;
 mod envfile;
+mod files_api;
 mod hub;
 mod init;
 mod messages;
@@ -106,6 +107,21 @@ async fn serve() -> ExitCode {
     }
     println!("database migrations up to date");
 
+    // C5: uploads land in the content-addressed dir. Creating it at boot
+    // surfaces a bad DECK_FILES_DIR as a boot error, not on first upload.
+    if let Err(e) = std::fs::create_dir_all(&config.files_dir) {
+        eprintln!(
+            "error: cannot create files dir {}: {e}",
+            config.files_dir.display()
+        );
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "file storage: {} (upload cap {} MiB)",
+        config.files_dir.display(),
+        config.max_upload_mb
+    );
+
     // Shared state: Postgres is the only durable store; hub/sessions/metrics
     // are in-memory (single node by design — multi-node later = stateless
     // WS nodes + pub/sub).
@@ -114,6 +130,8 @@ async fn serve() -> ExitCode {
         hub: Arc::new(hub::Hub::new()),
         sessions: Arc::new(sessions::Sessions::new()),
         metrics: Arc::new(metrics::Metrics::new()),
+        files_dir: config.files_dir.clone(),
+        max_upload_mb: config.max_upload_mb,
     };
 
     let addr = SocketAddr::new(config.host, config.port);

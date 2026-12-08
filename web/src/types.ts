@@ -42,6 +42,19 @@ export interface Message {
   thread_reply_count: number;
   /** C4: reactions grouped by emoji. */
   reactions: Reaction[];
+  /** C5: attached files in display order (max 10). */
+  files: FileAttachment[];
+}
+
+/** C5: an uploaded file attached to a message (mirrors files_api.rs). */
+export interface FileAttachment {
+  id: string;
+  /** Display metadata only — the on-disk path is sha256-derived. */
+  name: string;
+  size: number;
+  content_type: string;
+  /** Server-relative; media URLs append ?access_token=*** */
+  url: string;
 }
 
 /** C4: one reaction on a message (who reacted travels with it). */
@@ -120,3 +133,10 @@ export interface WsFrame {
 
 /** Server-side message length cap (messages.rs MAX_MESSAGE_LEN). */
 export const MAX_MESSAGE_LEN = 40000;
+
+/**
+ * C5: client-side upload cap (DECK_MAX_UPLOAD_MB default, MiB). The server
+ * enforces its own cap while streaming; this rejects oversized files before
+ * any bytes are sent (visible error, zero I/O).
+ */
+export const MAX_UPLOAD_MB = 50;

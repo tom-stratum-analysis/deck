@@ -4,6 +4,7 @@ import type { Channel, Message } from "../types";
 import { CloseIcon } from "./icons";
 import { Composer } from "./Composer";
 import { MessageRow } from "./MessageRow";
+import { useAttachments } from "./useAttachments";
 
 /**
  * C4: the right-side thread pane (Slack-style, ~420px). Header carries the
@@ -37,11 +38,14 @@ export function ThreadPane({
   /** Temp message ids whose optimistic send failed. */
   failed: ReadonlySet<string>;
   onClose: () => void;
-  onSendReply: (body: string) => void;
+  /** C5: body plus the ids of finished attachments to attach to the reply. */
+  onSendReply: (body: string, fileIds: string[]) => void;
   onToggleReaction: (m: Message, emoji: string) => void;
 }) {
-  const { user } = useAuth();
+  const { api, user } = useAuth();
   const rootName = names.get(root.user_id) ?? "Unknown";
+  // C5: the thread's own pending attachments (its composer feeds them).
+  const attachments = useAttachments();
 
   return (
     <aside className="flex w-[420px] shrink-0 flex-col border-l border-shell-600/30 bg-shell-850">
@@ -122,6 +126,8 @@ export function ThreadPane({
         onSend={onSendReply}
         disabled={!user || loading || Boolean(error)}
         placeholder={`Reply in #${channel.name} thread`}
+        attachments={attachments}
+        api={api}
       />
     </aside>
   );

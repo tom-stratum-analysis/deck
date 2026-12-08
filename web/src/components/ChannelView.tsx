@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type DragEvent } from "react";
 import { Virtuoso } from "react-virtuoso";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
@@ -7,6 +7,7 @@ import type { ChannelHandler } from "./Shell";
 import { Composer } from "./Composer";
 import { MessageRow } from "./MessageRow";
 import { ThreadPane } from "./ThreadPane";
+import { useAttachments } from "./useAttachments";
 
 const PAGE_SIZE = 100;
 const THREAD_PAGE_LIMIT = 100;
@@ -112,6 +113,9 @@ export function ChannelView({
   const [reloadNonce, setReloadNonce] = useState(0);
   // C4: the open thread pane (null = closed); replies are live-merged here.
   const [thread, setThread] = useState<ThreadState | null>(null);
+  // C5: composer attachments (paperclip + drops on the list/composer).
+  const attachments = useAttachments();
+  const [dropActive, setDropActive] = useState(false);
   const oldestRef = useRef(0);
   const olderGuard = useRef(false);
   /** C4: per-root reply count last seen (drives the unread-in-thread dot). */
@@ -247,9 +251,9 @@ export function ChannelView({
   // ack (the WS echo of the same message dedupes by id), mark failed on
   // error. C4 seam: retry affordance for failed sends.
   const send = useCallback(
-    async (raw: string) => {
+    async (raw: string, fileIds: string[]) => {
       const body = raw.trim();
-      if (!body || !user) return;
+      if ((!body && fileIds.length === 0) || !user) return;
       const temp = tempId();
       const optimistic: Message = {
         id: temp,
@@ -261,10 +265,14 @@ export function ChannelView({
         created_at: new Date().toISOString(),
         thread_reply_count: 0,
         reactions: [],
+        // C5: the finished attachments render immediately on the temp row.
+        files: fileIds.map((id) => attachments.ready.find((f) => f.id === id)).filter(
+          (f): f is NonNullable<typeof f> => f !== undefined,
+        ),
       };
       setMessages((list) => [...list, optimistic]);
       try {
-        const real = await api.postMessage(channel.id, body);
+        const real = await api.postMessage(channel.id, body, undefined, fileIds);
         setMessages((list) => list.map((m) => (m.id === temp ? real : m)));
         setFailed((s) => {
           if (!s.has(temp)) return s;
@@ -277,7 +285,7 @@ export function ChannelView({
         setFailed((s) => new Set(s).add(temp));
       }
     },
-    [api, channel.id, user, updateCursor],
+    [api, attachments, channel.id, user, updateCursor],
   );
 
   // C4: open the thread pane on a root. Forward-pages until caught up
@@ -322,10 +330,10 @@ export function ChannelView({
   // C4: reply inside the open thread — same optimistic send path as the
   // channel, just with a thread_root_id on the POST.
   const sendReply = useCallback(
-    async (raw: string) => {
+    async (raw: string, fileIds: string[]) => {
       const body = raw.trim();
       const root = thread;
-      if (!body || !user || !root || root.loading) return;
+      if ((!body && fileIds.length === 0) || !user || !root || root.loading) return;
       const temp = tempId();
       const optimistic: Message = {
         id: temp,
@@ -337,10 +345,11 @@ export function ChannelView({
         created_at: new Date().toISOString(),
         thread_reply_count: 0,
         reactions: [],
+        files: [],
       };
       setThread((t) => (t && t.rootId === root.rootId ? { ...t, replies: [...t.replies, optimistic] } : t));
       try {
-        const real = await api.postMessage(channel.id, body, root.rootId);
+        const real = await api.postMessage(channel.id, body, root.rootId, fileIds);
         setThread((t) =>
           t && t.rootId === root.rootId
             ? { ...t, replies: t.replies.map((m) => (m.id === temp ? real : m)) }
@@ -416,6 +425,24 @@ export function ChannelView({
     ? messages.find((m) => m.id === thread.rootId) ?? null
     : null;
 
+  // C5: dropping files anywhere on the message list feeds the composer's
+  // attachments (the composer area itself accepts drops too).
+  const onListDragOver = (e: DragEvent) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault(); // accept the drop
+    setDropActive(true);
+  };
+  const onListDragLeave = (e: DragEvent) => {
+    if (e.currentTarget.contains(e.relatedTarget as Node | null)) return; // still inside
+    setDropActive(false);
+  };
+  const onListDrop = (e: DragEvent) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    setDropActive(false);
+    attachments.start(e.dataTransfer.files, api);
+  };
+
   return (
     <div className="flex min-h-0 flex-1">
       <div className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -423,7 +450,19 @@ export function ChannelView({
           {loadingOlder && (
             <div className="shrink-0 px-4 pt-3 text-xs text-ink-700">Loading older messages…</div>
           )}
-          <div className="min-h-0 flex-1">
+          <div
+            className="relative min-h-0 flex-1"
+            onDragOver={onListDragOver}
+            onDragLeave={onListDragLeave}
+            onDrop={onListDrop}
+          >
+            {dropActive && (
+              <div className="pointer-events-none absolute inset-2 z-10 flex items-center justify-center rounded-xl border-2 border-dashed border-brand-400/70 bg-shell-900/70">
+                <span className="rounded-lg bg-shell-800 px-3 py-1.5 text-sm text-brand-300">
+                  Drop files to attach
+                </span>
+              </div>
+            )}
             <Virtuoso
               style={{ height: "100%" }}
               data={messages}
@@ -459,10 +498,12 @@ export function ChannelView({
           </div>
         )}
         <Composer
-          onSend={(b) => void send(b)}
+          onSend={(b, f) => void send(b, f)}
           disabled={!user}
           placeholder={`Message #${channel.name}`}
           onTyping={(on) => sendTyping(channel.id, on)}
+          attachments={attachments}
+          api={api}
         />
       </div>
       {thread && activeChannelRoot && (
@@ -475,7 +516,7 @@ export function ChannelView({
           names={names}
           failed={failed}
           onClose={closeThread}
-          onSendReply={(b) => void sendReply(b)}
+          onSendReply={(b, f) => void sendReply(b, f)}
           onToggleReaction={toggleReaction}
         />
       )}

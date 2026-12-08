@@ -43,6 +43,12 @@ impl Server {
     /// Spawn the built `deck` binary against the test database and wait for
     /// /healthz.
     async fn spawn(pg_url: &str) -> Result<Self, String> {
+        Self::spawn_with_env(pg_url, &[]).await
+    }
+
+    /// Like [Self::spawn] with extra environment overrides (C5: a per-test
+    /// files dir and a small upload cap).
+    async fn spawn_with_env(pg_url: &str, extra_env: &[(&str, &str)]) -> Result<Self, String> {
         // Grab a free port: bind :0, read it back, release.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .map_err(|e| format!("cannot bind ephemeral port: {e}"))?
@@ -61,16 +67,19 @@ impl Server {
             return Err(format!("binary not found at {}", bin.display()));
         }
 
-        let mut child = Command::new(&bin)
+        let mut command = Command::new(&bin);
+        command
             .arg("serve")
             .env("DECK_POSTGRES_URL", pg_url)
             .env("DECK_HOST", "127.0.0.1")
             .env("DECK_PORT", port.to_string())
             .env("DECK_ENV_FILE", "nonexistent-deck-test-env")
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| format!("spawn deck: {e}"))?;
+            .stderr(Stdio::piped());
+        for (k, v) in extra_env {
+            command.env(k, v);
+        }
+        let mut child = command.spawn().map_err(|e| format!("spawn deck: {e}"))?;
 
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::new();
@@ -1018,4 +1027,273 @@ async fn users_directory() {
         mine["display_name"], "It User",
         "directory carries display names"
     );
+}
+
+/// C5: file attachments — sha256 dedup, message attachment linkage,
+/// streaming download (both credential paths), and the size cap.
+#[tokio::test]
+async fn c5_files_upload_dedup_and_messages() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+
+    // Per-test content dir under the OS temp dir (unique, cleaned up at the
+    // end): the server derives the on-disk layout from sha256 beneath it.
+    let files_dir = std::env::temp_dir().join(format!("deck-c5-{}", Uuid::new_v4()));
+    let dir_str = files_dir.to_str().expect("temp dir is utf-8").to_string();
+    let server = match Server::spawn_with_env(
+        &pg,
+        &[
+            ("DECK_FILES_DIR", dir_str.as_str()),
+            ("DECK_MAX_UPLOAD_MB", "1"),
+        ],
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let email = format!("c5-{}@example.com", Uuid::new_v4());
+    let (access, _, _) = register(&client, &base, &email, "correct-horse-9")
+        .await
+        .expect("register succeeds");
+    let ch_name = format!("c5-{}", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "name": ch_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let channel_id = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Upload helper: builds a multipart/form-data body by hand (the server
+    // reads part name + bytes, so no mime/feature guessing) and POSTs it.
+    let upload = |data: Vec<u8>, name: Option<String>, ctype: Option<String>| {
+        let (boundary, base, client, access) = (
+            "deck-test-boundary",
+            base.clone(),
+            client.clone(),
+            access.clone(),
+        );
+        async move {
+            let mut parts: Vec<(&str, Option<&str>, Vec<u8>)> = vec![("file", None, data)];
+            let name_bytes = name.map(|n| n.into_bytes());
+            let ctype_bytes = ctype.map(|c| c.into_bytes());
+            if let Some(n) = &name_bytes {
+                parts.push(("name", None, n.clone()));
+            }
+            if let Some(c) = &ctype_bytes {
+                parts.push(("content_type", None, c.clone()));
+            }
+            let mut buf = Vec::new();
+            for (pname, ptype, pdata) in &parts {
+                buf.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+                buf.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{pname}\"\r\n").as_bytes(),
+                );
+                if let Some(ct) = ptype {
+                    buf.extend_from_slice(format!("Content-Type: {ct}\r\n").as_bytes());
+                }
+                buf.extend_from_slice(b"\r\n");
+                buf.extend_from_slice(pdata);
+                buf.extend_from_slice(b"\r\n");
+            }
+            buf.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+            client
+                .post(format!("{base}/files"))
+                .bearer_auth(&access)
+                .header(
+                    "Content-Type",
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(buf)
+                .send()
+                .await
+                .expect("upload request completes")
+        }
+    };
+
+    // --- upload + dedup ---------------------------------------------------------
+    let payload: Vec<u8> = (0..1024u32).map(|i| (i % 251) as u8).collect();
+
+    let r = upload(
+        payload.clone(),
+        Some("../../evil.pdf".to_string()),
+        Some("IMAGE/PDF".to_string()),
+    )
+    .await;
+    assert_eq!(r.status(), 201, "first upload creates the file");
+    let f1 = r.json::<serde_json::Value>().await.unwrap()["file"].clone();
+    let file_id = f1["id"].as_str().unwrap().to_string();
+    assert_eq!(f1["name"], "evil.pdf", "traversal parts are stripped");
+    assert_eq!(f1["content_type"], "image/pdf", "normalized to lowercase");
+    assert_eq!(f1["size"], 1024);
+    assert_eq!(f1["url"], format!("/files/{file_id}"));
+
+    // Same bytes again: dedup hit (200, same id) — content written once.
+    let r = upload(payload.clone(), None, None).await;
+    assert_eq!(r.status(), 200, "identical content is a dedup hit");
+    let f2 = r.json::<serde_json::Value>().await.unwrap()["file"].clone();
+    assert_eq!(f2["id"], file_id, "dedup returns the existing row");
+    assert_eq!(
+        count_files_under(&files_dir),
+        1,
+        "one content object on disk"
+    );
+
+    // --- message with attachments -------------------------------------------------
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "body": "with attachment", "file_ids": [file_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "message with a valid file_id is accepted");
+    let m = r.json::<serde_json::Value>().await.unwrap()["message"].clone();
+    let files = m["files"].as_array().expect("message json carries files");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0]["id"], file_id);
+    assert_eq!(files[0]["url"], format!("/files/{file_id}"));
+    assert_eq!(files[0]["name"], "evil.pdf");
+    assert_eq!(files[0]["size"], 1024);
+    assert_eq!(files[0]["content_type"], "image/pdf");
+
+    // A plain message still serializes an empty files array.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "body": "plain" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    assert!(
+        r.json::<serde_json::Value>().await.unwrap()["message"]["files"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Unknown file_id -> 404 (checked in the message transaction).
+    let e = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "body": "ghost", "file_ids": [Uuid::new_v4().to_string()] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 404, "unknown file_id rejected");
+
+    // More than 10 attachments -> 400.
+    let many: Vec<String> = (0..11).map(|_| Uuid::new_v4().to_string()).collect();
+    let e = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "body": "too many", "file_ids": many }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 400, "11 attachments rejected");
+
+    // --- download ------------------------------------------------------------------
+    let r = client
+        .get(format!("{base}/files/{file_id}"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok()),
+        Some("image/pdf"),
+        "content type round-trips"
+    );
+    assert_eq!(
+        r.headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok()),
+        Some("1024"),
+    );
+    assert!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok())
+            .unwrap()
+            .contains("private"),
+        "private cache (session-scoped content)"
+    );
+    let bytes = r.bytes().await.unwrap().to_vec();
+    assert_eq!(bytes, payload, "served bytes identical to the upload");
+
+    // The <img> path: session credential as a query parameter (the same
+    // credential the WS endpoint accepts) — <img> cannot set headers.
+    let r = client
+        .get(format!("{base}/files/{file_id}?access_token={access}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "query-param credential accepted for media");
+
+    // No credentials at all -> 401; unknown id -> 404.
+    let r = client
+        .get(format!("{base}/files/{file_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401, "download requires a session credential");
+    let r = client
+        .get(format!("{base}/files/{}", Uuid::new_v4()))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "missing file 404s");
+
+    // --- size cap --------------------------------------------------------------------
+    // Cap is 1 MiB on this server: one byte over is rejected mid-stream, with
+    // no partial row (insert happens only after a full stream) and no stray
+    // content object or temp file on disk.
+    let over: Vec<u8> = vec![7u8; 1024 * 1024 + 1];
+    let r = upload(over, None, None).await;
+    assert_eq!(r.status(), 413, "oversized upload rejected");
+    assert_eq!(
+        count_files_under(&files_dir),
+        1,
+        "413 leaves the disk layout untouched"
+    );
+
+    drop(server);
+    // Clean up the per-test content dir.
+    let _ = std::fs::remove_dir_all(&files_dir);
+}
+
+/// Count regular files under `dir` recursively (including .tmp).
+fn count_files_under(dir: &std::path::Path) -> u64 {
+    let mut n = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            if e.path().is_dir() {
+                stack.push(e.path());
+            } else {
+                n += 1;
+            }
+        }
+    }
+    n
 }

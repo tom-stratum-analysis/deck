@@ -1,6 +1,6 @@
 //! HTTP routes and shared application state.
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -9,7 +9,9 @@ use serde::Serialize;
 use sqlx::PgPool;
 use std::path::PathBuf;
 
-use crate::{auth_api, hub::Hub, messages, metrics::Metrics, sessions::Sessions, static_srv, ws};
+use crate::{
+    auth_api, files_api, hub::Hub, messages, metrics::Metrics, sessions::Sessions, static_srv, ws,
+};
 
 /// Shared application state, passed to every handler via axum State.
 ///
@@ -22,6 +24,12 @@ pub struct AppState {
     pub hub: std::sync::Arc<Hub>,
     pub sessions: std::sync::Arc<Sessions>,
     pub metrics: std::sync::Arc<Metrics>,
+    /// Upload storage root, content-addressed by sha256 (C5):
+    /// `{files_dir}/{sha256[0..2]}/{sha256}`.
+    pub files_dir: PathBuf,
+    /// Upload size cap in MiB (C5). The byte math + streaming enforcement
+    /// live in `files_api`.
+    pub max_upload_mb: u64,
 }
 
 /// JSON API error: `{"error": "<message>"}` with the given status.
@@ -108,6 +116,15 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
         Router::new()
             .route("/healthz", get(healthz))
             .route("/metrics", get(metrics))
+            // C5: file uploads (multipart) + streaming downloads. The
+            // default 2MB body limit is disabled on the upload route only —
+            // the per-chunk cap check in files_api is the size enforcement
+            // point (413), so a body of exactly the cap still succeeds.
+            .route(
+                "/files",
+                post(files_api::upload_file).layer(DefaultBodyLimit::disable()),
+            )
+            .route("/files/{id}", get(files_api::get_file))
             .route("/auth/register", post(auth_api::register))
             .route("/auth/login", post(auth_api::login))
             .route("/auth/refresh", post(auth_api::refresh))

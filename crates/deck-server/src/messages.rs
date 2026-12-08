@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::app::{ApiError, AppState};
 use crate::bearer::Bearer;
+use crate::files_api::{file_json, files_for, FileJson, MAX_FILES_PER_MESSAGE};
 use crate::hub::Envelope;
 
 /// Maximum message body length (chars).
@@ -41,6 +42,8 @@ pub struct MessageJson {
     pub thread_reply_count: i64,
     pub user_id: Uuid,
     pub body: String,
+    /// C5: attachments in display order (empty for plain messages).
+    pub files: Vec<FileJson>,
     pub reactions: Vec<ReactionJson>,
     pub created_at: DateTime<Utc>,
 }
@@ -66,6 +69,7 @@ fn row_to_json(row: MessageRow) -> MessageJson {
         thread_reply_count: 0,
         user_id: row.4,
         body: row.5,
+        files: Vec::new(),
         reactions: Vec::new(),
         created_at: row.6,
     }
@@ -203,8 +207,23 @@ pub async fn post_message(
     let user_id = user_from_token(&state, &token)?;
     let body = req.body;
     let thread_root_id = req.thread_root_id;
-    if body.trim().is_empty() {
-        return Err(ApiError::bad_request("body must not be empty"));
+    // C5: attachments — deduped (order kept), capped at
+    // MAX_FILES_PER_MESSAGE (400). An empty body is allowed ONLY when files
+    // are attached (a file-only message is a real product case).
+    let mut file_ids: Vec<Uuid> = req.file_ids.unwrap_or_default();
+    if file_ids.len() > MAX_FILES_PER_MESSAGE {
+        return Err(ApiError::bad_request(format!(
+            "a message can attach at most {MAX_FILES_PER_MESSAGE} files"
+        )));
+    }
+    {
+        let mut seen = std::collections::HashSet::new();
+        file_ids.retain(|id| seen.insert(*id));
+    }
+    if body.trim().is_empty() && file_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "body must not be empty (or attach a file)",
+        ));
     }
     if body.chars().count() > MAX_MESSAGE_LEN {
         return Err(ApiError::bad_request(format!(
@@ -245,6 +264,31 @@ pub async fn post_message(
         .fetch_one(&mut *tx)
         .await?;
     let id = ulid::Ulid::new().to_string();
+
+    // C5: every attached file must exist — checked in the SAME transaction
+    // as the message insert, so a missing id never leaves a half-attached
+    // message behind. 404: the id references a resource that is missing.
+    let file_rows: Vec<(Uuid, String, i64, String)> = if file_ids.is_empty() {
+        Vec::new()
+    } else {
+        let rows: Vec<(Uuid, String, i64, String)> =
+            sqlx::query_as("SELECT id, name, size, content_type FROM files WHERE id = ANY($1)")
+                .bind(&file_ids)
+                .fetch_all(&mut *tx)
+                .await?;
+        if rows.len() != file_ids.len() {
+            let _ = tx.rollback().await;
+            return Err(ApiError::not_found(
+                "one or more file_ids do not reference an uploaded file",
+            ));
+        }
+        rows
+    };
+    let files_by_id: std::collections::HashMap<Uuid, FileJson> = file_rows
+        .iter()
+        .map(|(fid, name, size, ct)| (*fid, file_json(*fid, name, *size, ct)))
+        .collect();
+
     let insert = sqlx::query(
         "INSERT INTO messages (id, channel_id, seq, thread_root_id, user_id, body)
          VALUES ($1, $2, $3, $4, $5, $6)",
@@ -266,9 +310,27 @@ pub async fn post_message(
         }
         Err(e) => return Err(e.into()),
     }
+    // C5: attachment links in client-supplied order (positions 0..n).
+    for (pos, file_id) in file_ids.iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO message_files (message_id, file_id, position)
+             VALUES ($1, $2, $3)",
+        )
+        .bind(&id)
+        .bind(file_id)
+        .bind(pos as i16)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
 
     let created_at = Utc::now();
+    // Rebuild the attachment list in the request's order from the verified
+    // rows (file_ids is deduped, so every id resolves exactly once).
+    let files: Vec<FileJson> = file_ids
+        .iter()
+        .filter_map(|fid| files_by_id.get(fid).cloned())
+        .collect();
     let message = MessageJson {
         id: id.clone(),
         channel_id,
@@ -278,6 +340,7 @@ pub async fn post_message(
         thread_reply_count: 0,
         user_id,
         body: body.clone(),
+        files,
         reactions: Vec::new(),
         created_at,
     };
@@ -307,6 +370,9 @@ pub struct PostMessageBody {
     body: String,
     #[serde(default)]
     thread_root_id: Option<String>,
+    /// C5: uploaded file ids to attach (order = display order, max 10).
+    #[serde(default)]
+    file_ids: Option<Vec<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -398,9 +464,12 @@ pub async fn get_messages(
         .map(|m| m.id.clone())
         .collect();
     let reply_counts = reply_counts_for(&state.pool, channel_id, &root_ids).await?;
+    // C5: attachments (third batched query per page, same pattern).
+    let mut files = files_for(&state.pool, &ids).await?;
     for m in &mut messages {
         m.reactions = reactions.remove(&m.id).unwrap_or_default();
         m.thread_reply_count = reply_counts.get(&m.id).copied().unwrap_or(0);
+        m.files = files.remove(&m.id).unwrap_or_default();
     }
     let next_before = if messages.len() as i64 == limit {
         match before {
@@ -460,8 +529,11 @@ pub async fn get_thread_replies(
     let mut messages: Vec<MessageJson> = rows.into_iter().map(row_to_json).collect();
     let ids: Vec<String> = messages.iter().map(|m| m.id.clone()).collect();
     let mut reactions = reactions_for(&state.pool, &ids).await?;
+    // C5: thread replies carry attachments too (same batched pattern).
+    let mut files = files_for(&state.pool, &ids).await?;
     for m in &mut messages {
         m.reactions = reactions.remove(&m.id).unwrap_or_default();
+        m.files = files.remove(&m.id).unwrap_or_default();
         // thread_reply_count stays 0: threads are flat, replies don't thread.
     }
     let next_since = if messages.len() as i64 == limit {
@@ -814,6 +886,12 @@ mod tests {
             thread_reply_count: 2,
             user_id: Uuid::new_v4(),
             body: "hi".into(),
+            files: vec![crate::files_api::file_json(
+                Uuid::new_v4(),
+                "photo.png",
+                1234,
+                "image/png",
+            )],
             reactions: vec![ReactionJson {
                 emoji: "thumbsup".into(),
                 count: 2,
@@ -825,12 +903,17 @@ mod tests {
         assert_eq!(v["seq"], 1);
         assert_eq!(v["body"], "hi");
         assert_eq!(v["thread_reply_count"], 2);
+        // C5: attachments round-trip with their download url.
+        assert_eq!(v["files"][0]["name"], "photo.png");
+        assert_eq!(v["files"][0]["url"], format!("/files/{}", m.files[0].id));
         assert_eq!(v["reactions"][0]["emoji"], "thumbsup");
         assert_eq!(v["reactions"][0]["count"], 2);
         let back: MessageJson = serde_json::from_value(v).expect("deserialize");
         assert_eq!(back.id, m.id);
         assert_eq!(back.thread_root_id, None);
         assert_eq!(back.thread_reply_count, 2);
+        assert_eq!(back.files.len(), 1);
+        assert_eq!(back.files[0].id, m.files[0].id);
         assert_eq!(back.reactions.len(), 1);
         assert_eq!(back.reactions[0].user_ids.len(), 2);
     }
