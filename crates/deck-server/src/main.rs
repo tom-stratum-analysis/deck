@@ -5,11 +5,20 @@
 
 mod app;
 mod auth;
+mod auth_api;
+mod bearer;
 mod config;
 mod db;
 mod envfile;
+mod hub;
 mod init;
+mod messages;
+mod metrics;
+mod sessions;
 mod validate;
+mod ws;
+
+use std::sync::Arc;
 
 use std::net::SocketAddr;
 use std::path::Path;
@@ -92,6 +101,16 @@ async fn serve() -> ExitCode {
     }
     println!("database migrations up to date");
 
+    // Shared state: Postgres is the only durable store; hub/sessions/metrics
+    // are in-memory (single node by design — multi-node later = stateless
+    // WS nodes + pub/sub).
+    let state = app::AppState {
+        pool,
+        hub: Arc::new(hub::Hub::new()),
+        sessions: Arc::new(sessions::Sessions::new()),
+        metrics: Arc::new(metrics::Metrics::new()),
+    };
+
     let addr = SocketAddr::new(config.host, config.port);
     match tokio::net::TcpListener::bind(addr).await {
         Ok(listener) => {
@@ -99,7 +118,7 @@ async fn serve() -> ExitCode {
                 "deck {v} listening on http://{addr}/",
                 v = env!("CARGO_PKG_VERSION")
             );
-            match axum::serve(listener, app::router()).await {
+            match axum::serve(listener, app::router(state)).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: server failed: {e}");

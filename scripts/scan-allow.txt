@@ -13,6 +13,9 @@ deck.env.example email
 # no real addresses.
 crates/deck-server/src/validate.rs email
 
+# auth_api.rs unit-test fixtures: synthetic single-char domain only.
+crates/deck-server/src/auth_api.rs email
+
 # db.rs integration test fixtures: synthetic deck.test addresses only,
 # no real addresses.
 crates/deck-server/tests/db.rs email

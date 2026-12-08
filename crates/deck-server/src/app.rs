@@ -1,7 +1,67 @@
-//! HTTP routes.
+//! HTTP routes and shared application state.
 
-use axum::{routing::get, Json, Router};
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use serde::Serialize;
+use sqlx::PgPool;
+
+use crate::{auth_api, hub::Hub, messages, metrics::Metrics, sessions::Sessions, ws};
+
+/// Shared application state, passed to every handler via axum State.
+///
+/// `pool` is the only durable state. `hub`, `sessions` and `metrics` are
+/// in-memory and single-node by design — multi-node later = stateless WS
+/// nodes + pub/sub (Postgres seqs stay the truth; see hub.rs/sessions.rs).
+#[derive(Clone)]
+pub struct AppState {
+    pub pool: PgPool,
+    pub hub: std::sync::Arc<Hub>,
+    pub sessions: std::sync::Arc<Sessions>,
+    pub metrics: std::sync::Arc<Metrics>,
+}
+
+/// JSON API error: `{"error": "<message>"}` with the given status.
+#[derive(Debug)]
+pub struct ApiError(pub StatusCode, pub String);
+
+impl ApiError {
+    pub fn bad_request(msg: impl Into<String>) -> Self {
+        Self(StatusCode::BAD_REQUEST, msg.into())
+    }
+    pub fn unauthorized(msg: impl Into<String>) -> Self {
+        Self(StatusCode::UNAUTHORIZED, msg.into())
+    }
+    pub fn forbidden(msg: impl Into<String>) -> Self {
+        Self(StatusCode::FORBIDDEN, msg.into())
+    }
+    pub fn not_found(msg: impl Into<String>) -> Self {
+        Self(StatusCode::NOT_FOUND, msg.into())
+    }
+    pub fn conflict(msg: impl Into<String>) -> Self {
+        Self(StatusCode::CONFLICT, msg.into())
+    }
+    pub fn internal(msg: impl Into<String>) -> Self {
+        Self(StatusCode::INTERNAL_SERVER_ERROR, msg.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.0, Json(serde_json::json!({ "error": self.1 }))).into_response()
+    }
+}
+
+impl From<sqlx::Error> for ApiError {
+    fn from(e: sqlx::Error) -> Self {
+        ApiError(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("database error: {e}"),
+        )
+    }
+}
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -23,9 +83,39 @@ async fn healthz() -> Json<HealthResponse> {
     Json(health_body())
 }
 
-/// Application router.
-pub fn router() -> Router {
-    Router::new().route("/healthz", get(healthz))
+/// Prometheus text exposition (hand-rolled; see `metrics`).
+async fn metrics(
+    State(state): State<AppState>,
+) -> ([(header::HeaderName, &'static str); 1], String) {
+    (
+        [(
+            header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        state.metrics.render(state.pool.size() as u64),
+    )
+}
+
+/// Application router: health, metrics, auth, channels/messages, WS.
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics))
+        .route("/auth/register", post(auth_api::register))
+        .route("/auth/login", post(auth_api::login))
+        .route("/auth/refresh", post(auth_api::refresh))
+        .route("/auth/logout", post(auth_api::logout))
+        .route("/me", get(auth_api::me))
+        .route(
+            "/channels",
+            get(messages::list_channels).post(messages::create_channel),
+        )
+        .route(
+            "/channels/:id/messages",
+            get(messages::get_messages).post(messages::post_message),
+        )
+        .route("/ws", get(ws::ws_upgrade))
+        .with_state(state)
 }
 
 #[cfg(test)]

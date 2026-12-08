@@ -33,6 +33,9 @@ is_allowed() {
   [ -f "$ALLOW_FILE" ] || return 1
   local line prefix name
   while read -r prefix name _; do
+    # Tolerate CRLF checkouts (core.autocrlf on Windows): strip a trailing CR.
+    prefix="${prefix%$'\r'}"
+    name="${name%$'\r'}"
     [ -n "${prefix:-}" ] || continue
     case "$prefix" in '#'*) continue ;; esac
     if [ "$name" = "$pattern" ]; then

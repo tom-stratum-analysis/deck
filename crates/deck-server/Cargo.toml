@@ -11,17 +11,24 @@ path = "src/main.rs"
 
 [dependencies]
 argon2 = "0.6"
-axum = "0.8"
-chrono = "0.4"
+axum = { version = "0.8", features = ["ws"] }
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+governor = "0.10"
 rand = "0.9"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 totp-rs = { version = "6.0", features = ["gen_secret"] }
-uuid = { version = "1", features = ["v4"] }
+ulid = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 ctor = "0.4"
+reqwest = { version = "0.12", features = ["json"] }
+# Client for the WS integration tests (the server side uses axum's `ws`
+# feature, which wraps tungstenite internally).
+tokio-tungstenite = "0.30"
