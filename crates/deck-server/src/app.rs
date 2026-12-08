@@ -10,9 +10,9 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 use crate::{
-    admin, admin_audit, auth_api, bots, export, files_api, hub::Hub, huddle, ldap, messages,
-    metrics::Metrics, notifications, oidc, pins, push, requests, scim, sessions::Sessions, sso,
-    static_srv, ws,
+    admin, admin_audit, analytics, auth_api, bots, export, files_api, hub::Hub, huddle, ldap,
+    messages, metrics::Metrics, notifications, oidc, pins, push, requests, scim,
+    sessions::Sessions, sso, static_srv, ws,
 };
 
 /// Shared application state, passed to every handler via axum State.
@@ -269,6 +269,12 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             // admin gate as the rest of the console.
             .route("/admin/audit", get(admin_audit::list_audit))
             .route("/admin/audit/export", get(admin_audit::export_audit))
+            // C12b: analytics (admin, read-only). Deliberately unaudited:
+            // the audit log tracks mutations (C7b) — dashboard reads write
+            // nothing, so logging them would only add noise (same policy as
+            // push-subscription reads, push.rs).
+            .route("/admin/analytics/overview", get(analytics::overview))
+            .route("/admin/analytics/activity", get(analytics::activity))
             // C9: bot admin — create (returns the one-time token), list
             // (no token material), revoke (idempotent; audit bot.revoked).
             .route("/admin/bots", get(bots::list_bots).post(bots::create_bot))

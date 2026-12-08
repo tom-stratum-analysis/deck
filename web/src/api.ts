@@ -1,6 +1,8 @@
 import type {
   AdminTeam,
   AdminUser,
+  AnalyticsActivity,
+  AnalyticsOverview,
   AuditPage,
   BotCreated,
   BotList,
@@ -703,6 +705,20 @@ export class Api {
     if (opts.actor_id) params.set("actor_id", opts.actor_id);
     const res = await this.raw(`/admin/audit/export?${params.toString()}`);
     return res.blob();
+  }
+
+  // ── C12b: analytics (admin, read-only) ─────────────────────────────────
+
+  /** C12b: admin analytics overview — headline counts + top 10 channels
+   * (30d). Read-only: the server logs no audit events for it. */
+  async analyticsOverview(): Promise<AnalyticsOverview> {
+    return this.request<AnalyticsOverview>("/admin/analytics/overview");
+  }
+
+  /** C12b: daily activity over a 14/30/90-day UTC window (ascending,
+   * zero-filled). Any other value is a 400 from the server. */
+  async analyticsActivity(days: number): Promise<AnalyticsActivity> {
+    return this.request<AnalyticsActivity>(`/admin/analytics/activity?days=${days}`);
   }
 
   /** Login (no bearer needed; no 401 retry). */

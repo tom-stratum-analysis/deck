@@ -407,3 +407,44 @@ export interface HuddleToken {
   /** ws/wss URL to connect to. */
   livekit_url: string;
 }
+
+// ── C12b: analytics (admin, read-only) ───────────────────────────────────
+
+/** One row of AnalyticsOverview.top_channels_30d (top 10 by volume). */
+export interface TopChannel {
+  channel_id: string;
+  message_count: number;
+}
+
+/**
+ * Admin analytics overview (GET /admin/analytics/overview). Headline counts
+ * over rolling UTC windows plus the top 10 channels by message volume in
+ * the last 30 days. Read-only — the server writes no audit events for it.
+ */
+export interface AnalyticsOverview {
+  messages_today: number;
+  messages_7d: number;
+  messages_30d: number;
+  active_users_7d: number;
+  active_users_30d: number;
+  channels_total: number;
+  channels_active_30d: number;
+  new_users_30d: number;
+  bots_total: number;
+  requests_open: number;
+  top_channels_30d: TopChannel[];
+}
+
+/** One day of AnalyticsActivity.series (zero-filled). */
+export interface ActivityPoint {
+  /** UTC calendar date, YYYY-MM-DD (no time part). */
+  date: string;
+  messages: number;
+  users: number;
+}
+
+/** Daily activity over a 14/30/90-day UTC window (ascending, zero-filled). */
+export interface AnalyticsActivity {
+  days: number;
+  series: ActivityPoint[];
+}

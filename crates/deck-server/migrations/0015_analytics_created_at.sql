@@ -1,0 +1,11 @@
+-- 0015: C12b — analytics + retention created_at range scans.
+--
+-- messages is indexed on (channel_id, seq DESC) for per-channel pagination
+-- (0004) and (thread_root_id) for threads (0004); neither helps a bare
+-- created_at predicate. Three hot paths now do created_at range scans:
+-- the analytics window counts + daily activity series + top-channels group
+-- by (C12b) and the retention sweep's cutoff delete (C7b). A single-column
+-- btree serves all of them; a composite (created_at, channel_id) would only
+-- matter for an index-only top-channels scan the planner can't promise, so
+-- it is not shipped (see docs/PERF.md).
+CREATE INDEX IF NOT EXISTS idx_messages_created_at ON messages (created_at);

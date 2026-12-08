@@ -1,10 +1,20 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
-import type { AdminTeam, AdminUser, AuditEvent, BotRow, CompanySettings } from "../types";
+import type {
+  ActivityPoint,
+  AdminTeam,
+  AdminUser,
+  AnalyticsActivity,
+  AnalyticsOverview,
+  AuditEvent,
+  BotRow,
+  CompanySettings,
+} from "../types";
+import { utcDateLabel } from "../util";
 import { CopyIcon, ShieldIcon } from "./icons";
 
-type Tab = "users" | "teams" | "bots" | "settings" | "audit";
+type Tab = "users" | "teams" | "bots" | "audit" | "settings" | "analytics";
 
 /** Shared small badge. */
 function Badge({ tone, children }: { tone: "brand" | "neutral" | "danger"; children: string }) {
@@ -1087,6 +1097,208 @@ function BotsTab() {
   );
 }
 
+// ── Analytics tab (C12b) ──────────────────────────────────────────────────
+
+/** One labeled stat card in the overview grid. */
+function StatCard({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div className="rounded-xl border border-shell-600/40 bg-shell-850 p-4">
+      <p className="text-[10px] font-semibold tracking-wider text-ink-700 uppercase">
+        {label}
+      </p>
+      <p className="mt-1 text-2xl font-semibold text-ink-100 tabular-nums">{value}</p>
+    </div>
+  );
+}
+
+/**
+ * C12b: daily-activity chart — pure CSS, no chart library: 14/30/90 bars
+ * is all a flex row of divs with % heights (of the window max) needs, and
+ * it keeps the bundle lean. The native `title` tooltip carries the exact
+ * per-day message + user counts; x-axis labels are sparse (~8 across, the
+ * first/last pinned to the edges) so a 90-day window stays legible.
+ */
+function ActivityBars({ series }: { series: ActivityPoint[] }) {
+  const max = series.reduce((m, p) => Math.max(m, p.messages), 1);
+  const step = Math.max(1, Math.ceil(series.length / 8));
+  return (
+    <div>
+      <div className="flex h-40 items-end gap-px">
+        {series.map((p) => (
+          <div
+            key={p.date}
+            className={`min-w-0 flex-1 rounded-t-sm transition-colors ${
+              p.messages === 0
+                ? "bg-shell-700"
+                : "bg-brand-500/80 hover:bg-brand-400"
+            }`}
+            style={{ height: `${p.messages === 0 ? 2 : Math.max(4, (p.messages / max) * 100)}%` }}
+            title={`${p.date}: ${p.messages} messages / ${p.users} users`}
+          />
+        ))}
+      </div>
+      <div className="relative mt-1 h-4">
+        {series.map((p, i) => {
+          const isLast = i === series.length - 1;
+          // Skip a last-day label that would crowd the previous one.
+          if (isLast && (series.length - 1) % step < step / 2) return null;
+          if (!isLast && i % step !== 0) return null;
+          const shift =
+            i === 0 ? "" : isLast ? "-translate-x-full" : "-translate-x-1/2";
+          return (
+            <span
+              key={p.date}
+              className={`absolute whitespace-nowrap text-[9px] text-ink-700 ${shift}`}
+              style={{ left: `${((i + 0.5) / series.length) * 100}%` }}
+            >
+              {utcDateLabel(p.date)}
+            </span>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * C12b: read-only analytics — headline stat cards + top channels + the
+ * daily-activity strip. Fetches only on tab activation (this component
+ * mounts only when the Analytics tab is selected) with a manual Refresh.
+ */
+function AnalyticsTab() {
+  const { api } = useAuth();
+  const [overview, setOverview] = useState<AnalyticsOverview | null>(null);
+  const [activity, setActivity] = useState<AnalyticsActivity | null>(null);
+  const [days, setDays] = useState(30);
+  /** Best-effort channel_id -> name map for the top-channels list. */
+  const [channelNames, setChannelNames] = useState<ReadonlyMap<string, string>>(new Map());
+  const [loading, setLoading] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const load = useCallback(async () => {
+    setRefreshing(true);
+    setError(null);
+    try {
+      const [ov, act] = await Promise.all([
+        api.analyticsOverview(),
+        api.analyticsActivity(days),
+      ]);
+      setOverview(ov);
+      setActivity(act);
+      // Names are a display nicety: a private channel this admin isn't in
+      // simply falls back to its short id, so failure here is not an error.
+      try {
+        const chs = await api.channels();
+        setChannelNames(new Map(chs.map((c) => [c.id, c.name])));
+      } catch {
+        setChannelNames(new Map());
+      }
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Could not load analytics.");
+    } finally {
+      setLoading(false);
+      setRefreshing(false);
+    }
+  }, [api, days]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  if (loading) return <p className="py-6 text-xs text-ink-700">Loading…</p>;
+
+  return (
+    <div className="flex flex-col gap-5">
+      <ErrorNote msg={error} />
+
+      {overview && (
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
+          <StatCard label="Messages today" value={overview.messages_today} />
+          <StatCard label="Messages · 7d" value={overview.messages_7d} />
+          <StatCard label="Messages · 30d" value={overview.messages_30d} />
+          <StatCard label="Active users · 7d" value={overview.active_users_7d} />
+          <StatCard label="Active users · 30d" value={overview.active_users_30d} />
+          <StatCard label="New users · 30d" value={overview.new_users_30d} />
+          <StatCard
+            label="Channels · 30d / total"
+            value={`${overview.channels_active_30d} / ${overview.channels_total}`}
+          />
+          <StatCard label="Bots" value={overview.bots_total} />
+          <StatCard label="Open requests" value={overview.requests_open} />
+        </div>
+      )}
+
+      {overview && overview.top_channels_30d.length > 0 && (
+        <div className="rounded-xl border border-shell-600/40 bg-shell-850">
+          <div className="border-b border-shell-600/30 px-4 py-2.5">
+            <h3 className="text-xs font-semibold tracking-wider text-ink-500 uppercase">
+              Top channels · 30d
+            </h3>
+          </div>
+          <ul className="divide-y divide-shell-600/20">
+            {overview.top_channels_30d.map((c, i) => {
+              const name = channelNames.get(c.channel_id);
+              return (
+                <li key={c.channel_id} className="flex items-center gap-3 px-4 py-2">
+                  <span className="w-5 text-right text-[11px] text-ink-700 tabular-nums">
+                    {i + 1}
+                  </span>
+                  <span
+                    className="min-w-0 flex-1 truncate text-sm text-ink-300"
+                    title={name ? c.channel_id : name ?? c.channel_id}
+                  >
+                    {name ? `#${name}` : c.channel_id.slice(0, 8)}
+                  </span>
+                  <span className="text-sm text-ink-500 tabular-nums">
+                    {c.message_count.toLocaleString()}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      )}
+
+      {activity && (
+        <div className="rounded-xl border border-shell-600/40 bg-shell-850 p-4">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-semibold tracking-wider text-ink-500 uppercase">
+              Daily activity
+            </h3>
+            <div className="flex items-center gap-1">
+              {[14, 30, 90].map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDays(d)}
+                  className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    days === d
+                      ? "bg-shell-700/80 text-ink-100"
+                      : "text-ink-500 hover:bg-shell-750 hover:text-ink-300"
+                  }`}
+                >
+                  {d}d
+                </button>
+              ))}
+              <button
+                type="button"
+                disabled={refreshing}
+                onClick={() => void load()}
+                className={`${ghostBtn} ml-2 border border-shell-600/50`}
+                title="Refresh analytics"
+              >
+                {refreshing ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+          </div>
+          <ActivityBars series={activity.series} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Console ───────────────────────────────────────────────────────────────
 
 /**
@@ -1121,6 +1333,7 @@ export function AdminConsole() {
           {tabBtn("bots", "Bots")}
           {tabBtn("audit", "Audit")}
           {tabBtn("settings", "Settings")}
+          {tabBtn("analytics", "Analytics")}
         </nav>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
@@ -1129,6 +1342,7 @@ export function AdminConsole() {
         {tab === "bots" && <BotsTab />}
         {tab === "audit" && <AuditTab />}
         {tab === "settings" && <SettingsTab />}
+        {tab === "analytics" && <AnalyticsTab />}
       </div>
     </div>
   );

@@ -5122,3 +5122,377 @@ async fn huddle_token_enabled() {
         .unwrap();
     assert_eq!(resp.status(), 404);
 }
+
+// ── C12b: analytics (admin, read-only) ───────────────────────────────────
+
+/// Snapshot of the global analytics windows straight from the DB.
+///
+/// The shared test DB accumulates traffic from *parallel* gateway tests, so
+/// the endpoints are asserted as exact deltas over this baseline, and the
+/// caller re-captures it in a retry loop if a concurrent insert lands
+/// between the baseline read and the endpoint read (global exact equality
+/// on a shared DB would be flaky by construction).
+struct AnalyticsBaseline {
+    messages_today: i64,
+    messages_7d: i64,
+    messages_30d: i64,
+    active_users_7d: i64,
+    active_users_30d: i64,
+    channels_total: i64,
+    channels_active_30d: i64,
+    new_users_30d: i64,
+    bots_total: i64,
+    requests_open: i64,
+    top_channels: Vec<(String, i64)>,
+}
+
+/// UTC midnight of a given date — same window bound the endpoints use
+/// (see analytics.rs). Explicit return type: sqlx's generic `bind` leaves
+/// the chrono timezone param ambiguous otherwise (E0283).
+fn midnight_utc(d: chrono::NaiveDate) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_naive_utc_and_offset(d.and_time(chrono::NaiveTime::MIN), chrono::Utc)
+}
+
+async fn analytics_baseline(pool: &sqlx::PgPool) -> AnalyticsBaseline {
+    let now = chrono::Utc::now();
+    let today = now.date_naive();
+    let m0 = midnight_utc(today);
+    let m6 = midnight_utc(today - chrono::TimeDelta::days(6));
+    let m29 = midnight_utc(today - chrono::TimeDelta::days(29));
+
+    let messages_today: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE created_at >= $1")
+            .bind(m0)
+            .fetch_one(pool)
+            .await
+            .expect("baseline messages_today");
+    let messages_7d: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE created_at >= $1")
+            .bind(m6)
+            .fetch_one(pool)
+            .await
+            .expect("baseline messages_7d");
+    let messages_30d: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE created_at >= $1")
+            .bind(m29)
+            .fetch_one(pool)
+            .await
+            .expect("baseline messages_30d");
+    let active_users_7d: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT user_id) FROM messages WHERE created_at >= $1")
+            .bind(m6)
+            .fetch_one(pool)
+            .await
+            .expect("baseline active_users_7d");
+    let active_users_30d: i64 =
+        sqlx::query_scalar("SELECT count(DISTINCT user_id) FROM messages WHERE created_at >= $1")
+            .bind(m29)
+            .fetch_one(pool)
+            .await
+            .expect("baseline active_users_30d");
+    let channels_total: i64 = sqlx::query_scalar("SELECT count(*) FROM channels")
+        .fetch_one(pool)
+        .await
+        .expect("baseline channels_total");
+    let channels_active_30d: i64 = sqlx::query_scalar(
+        "SELECT count(DISTINCT channel_id) FROM messages WHERE created_at >= $1",
+    )
+    .bind(m29)
+    .fetch_one(pool)
+    .await
+    .expect("baseline channels_active_30d");
+    let new_users_30d: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM users WHERE is_bot = false AND created_at >= $1")
+            .bind(m29)
+            .fetch_one(pool)
+            .await
+            .expect("baseline new_users_30d");
+    let bots_total: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE is_bot = true")
+        .fetch_one(pool)
+        .await
+        .expect("baseline bots_total");
+    let requests_open: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM requests WHERE status IN ('pending', 'accepted', 'in_progress')",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("baseline requests_open");
+    // Same query + ORDER BY (incl. the channel_id tie-break) as the endpoint,
+    // so the expected list is comparable entry-for-entry.
+    let top_channels: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT channel_id::text, count(*) AS n
+         FROM messages
+         WHERE created_at >= $1
+         GROUP BY channel_id
+         ORDER BY n DESC, channel_id
+         LIMIT 10",
+    )
+    .bind(m29)
+    .fetch_all(pool)
+    .await
+    .expect("baseline top_channels");
+
+    AnalyticsBaseline {
+        messages_today,
+        messages_7d,
+        messages_30d,
+        active_users_7d,
+        active_users_30d,
+        channels_total,
+        channels_active_30d,
+        new_users_30d,
+        bots_total,
+        requests_open,
+        top_channels,
+    }
+}
+
+/// C12b: the admin analytics endpoints are admin-only and return exact
+/// counts. Offline-safe: no LiveKit/SMTP/network — just the API + test DB.
+#[tokio::test]
+async fn c12b_analytics_admin_only_and_exact() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let admin_email = format!("c12b-admin-{}@example.com", Uuid::new_v4());
+    let server = Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)])
+        .await
+        .expect("server boots");
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+    let pool = sqlx::PgPool::connect(&pg).await.expect("pool for seeding");
+
+    // Bootstrap admin + one plain member (fresh accounts, so they are new to
+    // the 30d new-user / active-user sets).
+    let (admin_access, _, _) = register(&client, &base, &admin_email, "c12b-admin-pass-1")
+        .await
+        .expect("admin registers");
+    let member_email = format!("c12b-member-{}@example.com", Uuid::new_v4());
+    let (member_access, _, _) = register(&client, &base, &member_email, "c12b-member-pass-1")
+        .await
+        .expect("member registers");
+
+    let admin_id: String =
+        sqlx::query_scalar("SELECT id::text FROM users WHERE lower(email) = lower($1)")
+            .bind(&admin_email)
+            .fetch_one(&pool)
+            .await
+            .expect("admin id");
+    let member_id: String =
+        sqlx::query_scalar("SELECT id::text FROM users WHERE lower(email) = lower($1)")
+            .bind(&member_email)
+            .fetch_one(&pool)
+            .await
+            .expect("member id");
+
+    // A private channel owned by this test — isolated from parallel traffic.
+    let channel_id: String = sqlx::query_scalar(
+        "INSERT INTO channels (name, is_private) VALUES ($1, true) RETURNING id::text",
+    )
+    .bind(format!("c12b-analytics-{}", Uuid::new_v4().as_simple()))
+    .fetch_one(&pool)
+    .await
+    .expect("channel created");
+
+    // Seed 6 messages from the two users across 3 days:
+    //   today: 3 (admin, admin, member) · yesterday: 1 (member) · 2 days ago: 2
+    let now = chrono::Utc::now();
+    let prefix = format!("c12b-{}", Uuid::new_v4().as_simple());
+    let plan: [(i64, &str); 6] = [
+        (0, "admin"),
+        (0, "admin"),
+        (0, "member"),
+        (1, "member"),
+        (2, "admin"),
+        (2, "member"),
+    ];
+    for (i, (back_days, who)) in plan.iter().enumerate() {
+        let user_id = if *who == "admin" {
+            &admin_id
+        } else {
+            &member_id
+        };
+        sqlx::query(
+            "INSERT INTO messages (id, channel_id, seq, user_id, body, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(format!("{prefix}-{}", i))
+        .bind(&channel_id)
+        .bind(i as i64 + 1)
+        .bind(user_id)
+        .bind("c12b analytics seed")
+        .bind(now - chrono::TimeDelta::days(*back_days))
+        .execute(&pool)
+        .await
+        .expect("seed message");
+    }
+
+    // Overview: exact deltas over the DB baseline (retry absorbs concurrent
+    // inserts from parallel tests between baseline read and endpoint read).
+    let mut overview_ok = false;
+    for _ in 0..5 {
+        let b = analytics_baseline(&pool).await;
+        let resp = client
+            .get(format!("{base}/admin/analytics/overview"))
+            .bearer_auth(&admin_access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "overview is admin-readable");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        overview_ok = v["messages_today"].as_i64() == Some(b.messages_today + 3)
+            && v["messages_7d"].as_i64() == Some(b.messages_7d + 6)
+            && v["messages_30d"].as_i64() == Some(b.messages_30d + 6)
+            && v["active_users_7d"].as_i64() == Some(b.active_users_7d + 2)
+            && v["active_users_30d"].as_i64() == Some(b.active_users_30d + 2)
+            && v["channels_total"].as_i64() == Some(b.channels_total + 1)
+            && v["channels_active_30d"].as_i64() == Some(b.channels_active_30d + 1)
+            && v["new_users_30d"].as_i64() == Some(b.new_users_30d + 2)
+            && v["bots_total"].as_i64() == Some(b.bots_total)
+            && v["requests_open"].as_i64() == Some(b.requests_open);
+        if overview_ok {
+            break;
+        }
+    }
+    assert!(
+        overview_ok,
+        "overview counts match the DB baseline + the 6 seeded messages exactly"
+    );
+
+    // top_channels_30d: entry-for-entry equal to the top-10 the DB holds at
+    // that instant (same query/ORDER BY), and our channel — which only we
+    // write to, so its 30d count is race-free — carries exactly 6.
+    let m29 = midnight_utc(chrono::Utc::now().date_naive() - chrono::TimeDelta::days(29));
+    let my_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE channel_id = $1 AND created_at >= $2",
+    )
+    .bind(&channel_id)
+    .bind(m29)
+    .fetch_one(&pool)
+    .await
+    .expect("my channel count");
+    assert_eq!(
+        my_count, 6,
+        "the seeded channel holds exactly 6 messages in 30d"
+    );
+    let mut top_ok = false;
+    for _ in 0..5 {
+        let b = analytics_baseline(&pool).await;
+        let resp = client
+            .get(format!("{base}/admin/analytics/overview"))
+            .bearer_auth(&admin_access)
+            .send()
+            .await
+            .unwrap();
+        let v: serde_json::Value = resp.json().await.unwrap();
+        let got = v["top_channels_30d"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        assert!(got.len() <= 10, "top_channels_30d is capped at 10");
+        top_ok = got.len() == b.top_channels.len()
+            && got.iter().enumerate().all(|(i, item)| {
+                item["channel_id"].as_str() == Some(b.top_channels[i].0.as_str())
+                    && item["message_count"].as_i64() == Some(b.top_channels[i].1)
+            });
+        if top_ok {
+            break;
+        }
+    }
+    assert!(
+        top_ok,
+        "top_channels_30d matches the DB top-10 exactly (descending, id tie-break)"
+    );
+
+    // Activity days=30: 30 ascending UTC days, today included, zero-filled
+    // sum == the DB 30d total + the 6 seeded messages (same window bounds).
+    let mut act_ok = false;
+    for _ in 0..5 {
+        let now = chrono::Utc::now();
+        let start = now.date_naive() - chrono::TimeDelta::days(29);
+        let m_start = midnight_utc(start);
+        let db_sum: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM messages WHERE created_at >= $1")
+                .bind(m_start)
+                .fetch_one(&pool)
+                .await
+                .expect("db window sum");
+        let resp = client
+            .get(format!("{base}/admin/analytics/activity?days=30"))
+            .bearer_auth(&admin_access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["days"].as_i64(), Some(30));
+        let series = v["series"].as_array().cloned().unwrap_or_default();
+        let start_s = start.format("%Y-%m-%d").to_string();
+        let today_s = now.date_naive().format("%Y-%m-%d").to_string();
+        // Short-circuit && keeps the first()/last() unwraps safe.
+        act_ok = series.len() == 30
+            && series.first().unwrap()["date"].as_str() == Some(start_s.as_str())
+            && series.last().unwrap()["date"].as_str() == Some(today_s.as_str())
+            && series
+                .windows(2)
+                .all(|w| w[0]["date"].as_str() < w[1]["date"].as_str())
+            && series
+                .iter()
+                .map(|p| p["messages"].as_i64().unwrap_or(-1))
+                .sum::<i64>()
+                == db_sum + 6;
+        if act_ok {
+            break;
+        }
+    }
+    assert!(
+        act_ok,
+        "activity days=30: length 30, date[0] == today-29, ascending, zero-filled sum exact"
+    );
+
+    // The default window is 30 too.
+    let resp = client
+        .get(format!("{base}/admin/analytics/activity"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200, "absent days defaults to 30");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["days"].as_i64(), Some(30));
+
+    // Anything outside 14/30/90 is a 400 with the exact error text.
+    let resp = client
+        .get(format!("{base}/admin/analytics/activity?days=99"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"].as_str(), Some("days must be 14, 30 or 90"));
+
+    // The admin guard: a non-admin is a 403; no token is a 401.
+    let resp = client
+        .get(format!("{base}/admin/analytics/overview"))
+        .bearer_auth(&member_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        403,
+        "a non-admin is rejected by the admin guard"
+    );
+    let resp = client
+        .get(format!("{base}/admin/analytics/activity"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        401,
+        "no token is rejected before the role check"
+    );
+}

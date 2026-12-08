@@ -50,3 +50,19 @@ export function formatBytes(n: number): string {
   } while (v >= 1024 && u < units.length - 1);
   return `${v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[u]}`;
 }
+
+const utcDayFmt = new Intl.DateTimeFormat("en-GB", {
+  timeZone: "UTC",
+  day: "2-digit",
+  month: "short",
+});
+
+/**
+ * C12b: "YYYY-MM-DD" (a UTC calendar date from the analytics series) ->
+ * "08 Dec" — the daily-activity x-axis. Fixed locale + UTC zone so the label
+ * never drifts with the host's locale or timezone.
+ */
+export function utcDateLabel(date: string): string {
+  const d = new Date(`${date}T00:00:00Z`);
+  return Number.isNaN(d.getTime()) ? "" : utcDayFmt.format(d);
+}

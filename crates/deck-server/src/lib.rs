@@ -8,6 +8,7 @@
 
 pub mod admin;
 pub mod admin_audit;
+pub mod analytics;
 pub mod app;
 pub mod audit;
 pub mod auth;
