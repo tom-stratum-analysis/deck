@@ -15,10 +15,11 @@ import { AdminConsole } from "./AdminConsole";
 import { ChannelView } from "./ChannelView";
 import { NotificationBell } from "./NotificationBell";
 import { RequestsBoard } from "./RequestsBoard";
+import { SavedList } from "./SavedList";
 import { SettingsModal } from "./SettingsModal";
 import { Sidebar, type MainView } from "./Sidebar";
 import { TopBar } from "./TopBar";
-import { GearIcon, LightbulbIcon } from "./icons";
+import { BookmarkIcon, GearIcon, LightbulbIcon } from "./icons";
 
 /** Live-frame + gap + C4 ephemeral handler registered per open channel. */
 export interface ChannelHandler {
@@ -456,6 +457,21 @@ export function Shell() {
     [api, selectChannel],
   );
 
+  // C8b: open a saved item — the same jump mechanics as a notification
+  // click (?focus= drives a channel (re)mount; focusRequest drives the
+  // already-open channel).
+  const openSaved = useCallback(
+    (channelId: string, messageId: string) => {
+      setView("channels");
+      const url = new URL(window.location.href);
+      url.searchParams.set("focus", messageId);
+      window.history.pushState(null, "", url.pathname + url.search);
+      if (activeIdRef.current !== channelId) selectChannel(channelId);
+      setFocusRequest({ messageId, nonce: Date.now() });
+    },
+    [selectChannel],
+  );
+
   // C6: mark the whole inbox read.
   const markAllRead = useCallback(() => {
     void api
@@ -559,6 +575,55 @@ export function Shell() {
               onFocusConsumed={() => setRequestFocus(null)}
               refreshKey={requestRefresh}
             />
+          </>
+        ) : view === "saved" ? (
+          <>
+            {/* C8b: the Saved view's own slim header — same shape as the
+             * Requests header (live badge + bell + settings stay live). */}
+            <header className="flex h-14 shrink-0 items-center gap-2.5 border-b border-shell-600/30 bg-shell-900 px-4">
+              <BookmarkIcon className="h-4.5 w-4.5 shrink-0 text-brand-300" />
+              <h1 className="text-[15px] font-semibold tracking-wide text-ink-100">Saved</h1>
+              <div className="ml-auto flex shrink-0 items-center gap-2.5">
+                <span
+                  className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium tracking-wide ${
+                    wsPhase === "open" || wsPhase === "resuming"
+                      ? "border-brand-500/30 bg-brand-900/40 text-brand-300"
+                      : "border-warn-400/30 bg-warn-400/10 text-warn-300"
+                  }`}
+                  title={
+                    wsPhase === "open" || wsPhase === "resuming"
+                      ? "Connected to the realtime gateway"
+                      : "Reconnecting to the gateway"
+                  }
+                >
+                  <span
+                    className={`h-1.5 w-1.5 rounded-full ${
+                      wsPhase === "open" || wsPhase === "resuming"
+                        ? "bg-brand-400"
+                        : "animate-pulse bg-warn-400"
+                    }`}
+                  />
+                  {wsPhase === "open" || wsPhase === "resuming" ? "live" : "reconnecting"}
+                </span>
+                <NotificationBell
+                  items={notifItems}
+                  unread={notifUnread}
+                  open={bellOpen}
+                  onToggle={() => setBellOpen((o) => !o)}
+                  onOpenItem={openNotification}
+                  onMarkAllRead={markAllRead}
+                />
+                <button
+                  type="button"
+                  onClick={() => setSettingsOpen(true)}
+                  title="Settings"
+                  className="rounded-md p-2 text-ink-500 transition-colors hover:bg-shell-750 hover:text-ink-300"
+                >
+                  <GearIcon className="h-5 w-5" />
+                </button>
+              </div>
+            </header>
+            <SavedList onOpen={openSaved} />
           </>
         ) : activeChannel ? (
           <>

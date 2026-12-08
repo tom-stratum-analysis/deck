@@ -75,6 +75,12 @@ impl AuditAction {
     pub const REQUEST_CREATED: Self = Self("request.created");
     /// C8a: an admin triaged a request (status / assignee / close).
     pub const REQUEST_TRIAGED: Self = Self("request.triaged");
+    /// C8b: an admin pinned a message in a channel.
+    pub const MESSAGE_PINNED: Self = Self("message.pinned");
+    /// C8b: an admin removed a channel pin.
+    pub const MESSAGE_UNPINNED: Self = Self("message.unpinned");
+    /// C8b: a channel member exported the channel's full history.
+    pub const CHANNEL_EXPORTED: Self = Self("channel.exported");
 
     pub const fn as_str(self) -> &'static str {
         self.0
@@ -103,6 +109,9 @@ pub const ALL_ACTIONS: &[AuditAction] = &[
     AuditAction::RETENTION_PURGED,
     AuditAction::REQUEST_CREATED,
     AuditAction::REQUEST_TRIAGED,
+    AuditAction::MESSAGE_PINNED,
+    AuditAction::MESSAGE_UNPINNED,
+    AuditAction::CHANNEL_EXPORTED,
 ];
 
 /// One audit event (the row shape of `audit_events`).

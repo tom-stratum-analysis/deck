@@ -417,6 +417,35 @@ struct FileChunkStream {
 
 const FILE_CHUNK_SIZE: usize = 128 * 1024;
 
+/// Stream an in-memory byte buffer to the client in 128 KiB chunks (the
+/// C8b export body). The buffer is already in RAM by design — this is a
+/// split, not a read — so the client receives the body in bounded frames
+/// exactly like a file download.
+pub struct BytesChunkStream {
+    bytes: bytes::Bytes,
+}
+
+impl BytesChunkStream {
+    pub fn new(data: Vec<u8>) -> Self {
+        Self {
+            bytes: bytes::Bytes::from(data),
+        }
+    }
+}
+
+impl Stream for BytesChunkStream {
+    type Item = Result<bytes::Bytes, std::io::Error>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.bytes.is_empty() {
+            return Poll::Ready(None);
+        }
+        let n = FILE_CHUNK_SIZE.min(self.bytes.len());
+        let chunk = self.bytes.split_to(n);
+        Poll::Ready(Some(Ok(chunk)))
+    }
+}
+
 impl Stream for FileChunkStream {
     type Item = Result<bytes::Bytes, std::io::Error>;
 

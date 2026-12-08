@@ -303,3 +303,44 @@ export const MAX_MESSAGE_LEN = 40000;
  * any bytes are sent (visible error, zero I/O).
  */
 export const MAX_UPLOAD_MB = 50;
+
+// ── C8b: channel export + pins + saved items ──────────────────────────────
+// No new WS envelopes for pins/bookmarks (deliberate, v1): both are
+// low-frequency, local+API state — the acting client updates optimistically
+// and the strip/list refetches on action. See deck-server pins.rs.
+
+/** C8b: one channel pin (GET /channels/:id/pins). Carries NO message body —
+ * the UI resolves the message with the focus jump, not a second fetch. */
+export interface ChannelPin {
+  message_id: string;
+  created_by: string | null;
+  /** RFC3339 (when it was pinned). */
+  created_at: string;
+}
+
+export interface ChannelPinList {
+  pins: ChannelPin[];
+}
+
+/** C8b: one saved (bookmarked) item — a message-lite plus its channel. */
+export interface SavedItem {
+  channel: { id: string; name: string; team_name: string | null };
+  message: {
+    id: string;
+    body: string;
+    author: string;
+    /** RFC3339 (when the message was posted). */
+    created_at: string;
+    /** Attachment names only (preview; no bytes). */
+    files: string[];
+  };
+  /** RFC3339 (when the user saved it). */
+  saved_at: string;
+}
+
+/** C8b: keyset page of the caller's saved items (newest first). */
+export interface SavedPage {
+  items: SavedItem[];
+  /** Opaque cursor for the next (older) page. null = no more. */
+  next_before: string | null;
+}

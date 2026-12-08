@@ -3,6 +3,8 @@ import type {
   AdminUser,
   AuditPage,
   Channel,
+  ChannelPin,
+  ChannelPinList,
   CompanySettings,
   DirectoryUser,
   FileAttachment,
@@ -15,6 +17,7 @@ import type {
   RequestPage,
   RequestStatus,
   RequestVoteResult,
+  SavedPage,
   SsoMethods,
   ThreadPage,
   TokenPair,
@@ -468,6 +471,57 @@ export class Api {
     body: { status: RequestStatus; assignee_id?: string | null; close_reason?: string | null },
   ): Promise<RequestItem> {
     return this.request<RequestItem>(`/requests/${id}`, { method: "PATCH", json: body });
+  }
+
+  // ── C8b: channel export + pins + saved items ───────────────────────────
+
+  /**
+   * C8b: download the channel's full history (JSON or Markdown). The
+   * server answers with a Content-Disposition attachment, so the caller
+   * resolves the Blob and drops it into a download link (same contract as
+   * the audit CSV path). Member-gated server-side.
+   */
+  async channelExport(channelId: string, format: "json" | "markdown"): Promise<Blob> {
+    const res = await this.raw(`/channels/${channelId}/export?format=${format}`);
+    return res.blob();
+  }
+
+  /** C8b: the channel's pins (members; no message bodies). */
+  async listPins(channelId: string): Promise<ChannelPinList> {
+    return this.request<ChannelPinList>(`/channels/${channelId}/pins`);
+  }
+
+  /** C8b: pin a message (admin). 201 on create; 200 (same body) idempotent. */
+  async pinMessage(channelId: string, messageId: string): Promise<ChannelPin> {
+    return this.request<ChannelPin>(`/channels/${channelId}/pins/${messageId}`, { method: "POST" });
+  }
+
+  /** C8b: unpin a message (admin). 204; 404 when not pinned. */
+  async unpinMessage(channelId: string, messageId: string): Promise<void> {
+    await this.requestVoid(`/channels/${channelId}/pins/${messageId}`, { method: "DELETE" });
+  }
+
+  /** C8b: save a message to the caller's list. 201 on create; 200 idempotent. */
+  async saveMessage(channelId: string, messageId: string): Promise<void> {
+    await this.raw(`/me/bookmarks`, {
+      method: "POST",
+      json: { channel_id: channelId, message_id: messageId },
+    });
+  }
+
+  /** C8b: remove a saved item. 204; 404 when not saved. */
+  async unsaveMessage(channelId: string, messageId: string): Promise<void> {
+    const q = new URLSearchParams({ channel_id: channelId, message_id: messageId });
+    await this.requestVoid(`/me/bookmarks?${q.toString()}`, { method: "DELETE" });
+  }
+
+  /** C8b: the caller's saved items, newest first, keyset-paged. */
+  async listSaved(opts: { limit?: number; before?: string } = {}): Promise<SavedPage> {
+    const q = new URLSearchParams();
+    if (opts.limit !== undefined) q.set("limit", String(opts.limit));
+    if (opts.before) q.set("before", opts.before);
+    const qs = q.toString();
+    return this.request<SavedPage>(`/me/saved${qs ? `?${qs}` : ""}`);
   }
 
   // ── C6: admin console (admin-role-gated server-side) ───────────────────

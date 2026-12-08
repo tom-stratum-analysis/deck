@@ -3558,3 +3558,510 @@ async fn c8a_request_queue() {
     assert!(body.contains("- [3] Crash on export (#bug)"));
     assert!(body.contains("- [1] Dark mode — The UI is very bright. (#feature)"));
 }
+
+/// C8b: channel export (JSON/Markdown, member-gated, 50k cap) + channel
+/// pins (admin-managed, audited) + per-user bookmarks / saved items
+/// (private, unaudited). Fresh channel per run (uuid name) so message
+/// counts are exact; 'general' is shared, so bookmark assertions there
+/// scope to the message ids created in THIS run.
+#[tokio::test]
+async fn c8b_export_pins_bookmarks() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&pg)
+        .await
+        .expect("direct pool for row assertions");
+    let admin_email = format!("c8b-{}@example.com", Uuid::new_v4());
+    let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (admin_access, _, admin_user) = register(&client, &base, &admin_email, "correct-horse-9")
+        .await
+        .expect("bootstrap admin registers");
+    assert_eq!(admin_user["role"], "admin");
+    let admin_id: Uuid = admin_user["id"].as_str().unwrap().parse().unwrap();
+    let (a_access, _, a_user) = register_as(
+        &client,
+        &base,
+        &format!("c8b-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "It A",
+    )
+    .await
+    .expect("A registers");
+    let a_id: Uuid = a_user["id"].as_str().unwrap().parse().unwrap();
+    let (b_access, _, b_user) = register_as(
+        &client,
+        &base,
+        &format!("c8b-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "It B",
+    )
+    .await
+    .expect("B registers");
+    let _b_id: Uuid = b_user["id"].as_str().unwrap().parse().unwrap();
+
+    // ── fresh channel: admin creates, A joins, B does NOT join ──────────
+    let ch_name = format!("c8b-{}", Uuid::new_v4().as_simple());
+    let r = client
+        .post(format!("{base}/admin/channels"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "name": ch_name }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "admin creates the channel");
+    let ch: serde_json::Value = r.json().await.unwrap();
+    let channel_id: Uuid = ch["channel"]["id"].as_str().unwrap().parse().unwrap();
+
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/join"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204, "A joins the channel");
+
+    let body_text = "C8b export probe";
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/messages"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({ "body": body_text }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "A posts the only message");
+    let msg: serde_json::Value = r.json().await.unwrap();
+    let message_id = msg["id"].as_str().unwrap().to_string();
+
+    // ── export: non-member 403 (ensure_member convention) ───────────────
+    let r = client
+        .get(format!("{base}/channels/{channel_id}/export?format=json"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "a non-member cannot export");
+
+    // Unknown channel -> 404 (the other half of the convention).
+    let r = client
+        .get(format!(
+            "{base}/channels/00000000-0000-0000-0000-000000000000/export"
+        ))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "unknown channel 404s");
+
+    // Bad format -> 400.
+    let r = client
+        .get(format!("{base}/channels/{channel_id}/export?format=csv"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "unknown format rejected");
+
+    // ── export: JSON ─────────────────────────────────────────────────────
+    let r = client
+        .get(format!("{base}/channels/{channel_id}/export?format=json"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a member can export");
+    let ct = r
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        ct.starts_with("application/json"),
+        "json content-type: {ct}"
+    );
+    let cd = r
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(
+        cd.contains("attachment") && cd.contains(&format!("filename=\"{ch_name}.json\"")),
+        "download filename: {cd}"
+    );
+    let doc: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(doc["channel"]["name"], ch_name);
+    assert!(
+        doc["channel"]["team_name"].is_null(),
+        "company channel has no team"
+    );
+    assert_eq!(doc["message_count"], 1, "the fresh channel has exactly one");
+    assert_eq!(doc["messages"][0]["id"], message_id);
+    assert_eq!(doc["messages"][0]["body"], body_text);
+    assert_eq!(doc["messages"][0]["user_id"], a_id.to_string());
+    assert!(doc["exported_at"].is_string());
+
+    // Audit: channel.exported with the exporter as actor + format/count meta.
+    let (actor_id, meta): (Option<Uuid>, serde_json::Value) = sqlx::query_as(
+        "SELECT actor_id, meta FROM audit_events
+         WHERE action = 'channel.exported' AND target_id = $1
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(channel_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("audit channel.exported row");
+    assert_eq!(actor_id, Some(a_id), "the exporter is the actor");
+    assert_eq!(meta["format"], "json");
+    assert_eq!(meta["count"], 1);
+
+    // ── export: Markdown ─────────────────────────────────────────────────
+    let r = client
+        .get(format!(
+            "{base}/channels/{channel_id}/export?format=markdown"
+        ))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "a member can export markdown");
+    let ct = r
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/markdown"), "md content-type: {ct}");
+    let md = r.text().await.unwrap();
+    // Company channel: no team prefix in the header.
+    assert!(
+        md.starts_with(&format!("# #{ch_name} — exported ")),
+        "md header: {md:?}"
+    );
+    assert!(md.contains("It A"), "md carries the author name");
+    assert!(
+        md.contains(&format!("> {body_text}")),
+        "md carries the body line"
+    );
+    // A plain message has no attachments/reactions/thread sub-lines.
+    assert!(!md.contains("> attachments:"));
+    assert!(!md.contains("> reactions:"));
+    assert!(!md.contains("> thread:"));
+
+    // ── pins: admin write, member read, audited ─────────────────────────
+    // Non-admin pin -> 403.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/pins/{message_id}"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "a non-admin cannot pin");
+
+    // Message not in the channel -> 404 (use a message from 'general').
+    let general_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM channels WHERE name = 'general' AND team_id IS NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("general exists");
+    let r = client
+        .post(format!("{base}/channels/{general_id}/messages"))
+        .bearer_auth(&b_access)
+        .json(&serde_json::json!({ "body": "c8b general message" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "B posts in general");
+    let gmsg: serde_json::Value = r.json().await.unwrap();
+    let general_msg_id = gmsg["id"].as_str().unwrap().to_string();
+    let r = client
+        .post(format!(
+            "{base}/channels/{channel_id}/pins/{general_msg_id}"
+        ))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "pinning a foreign message 404s");
+
+    // Bogus message id -> 404 as well.
+    let r = client
+        .post(format!(
+            "{base}/channels/{channel_id}/pins/01J5NOTAREALMESSAGEID0000000"
+        ))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "bogus message id 404s");
+
+    // Admin pin -> 201 with the pin body.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/pins/{message_id}"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "admin pins");
+    let pin: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(pin["message_id"], message_id);
+    assert_eq!(pin["created_by"], admin_id.to_string());
+
+    // Re-pin -> 200 idempotent, same body.
+    let r = client
+        .post(format!("{base}/channels/{channel_id}/pins/{message_id}"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "re-pin is idempotent 200");
+    let pin2: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(pin2["message_id"], pin["message_id"]);
+    assert_eq!(pin2["created_by"], pin["created_by"]);
+
+    // Member read: A lists the pin; the list carries no message body.
+    let r = client
+        .get(format!("{base}/channels/{channel_id}/pins"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "members can read the pin list");
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["pins"].as_array().unwrap().len(), 1);
+    assert_eq!(v["pins"][0]["message_id"], message_id);
+    assert!(
+        v["pins"][0].get("body").is_none(),
+        "the pin list deliberately carries no bodies"
+    );
+
+    // Audit: message.pinned with the admin as actor (exactly one row — the
+    // idempotent re-pin appends no second transition row).
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+         WHERE action = 'message.pinned' AND target_id = $1",
+    )
+    .bind(&message_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "exactly one pinned audit row (re-pin is a no-op)");
+    let (actor_id,): (Option<Uuid>,) = sqlx::query_as(
+        "SELECT actor_id FROM audit_events
+         WHERE action = 'message.pinned' AND target_id = $1",
+    )
+    .bind(&message_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(actor_id, Some(admin_id));
+
+    // Unpin -> 204; list empty; unpin again -> 404.
+    let r = client
+        .delete(format!("{base}/channels/{channel_id}/pins/{message_id}"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204, "admin unpins");
+    let r = client
+        .get(format!("{base}/channels/{channel_id}/pins"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        v["pins"].as_array().unwrap().is_empty(),
+        "unpin empties the list"
+    );
+    let r = client
+        .delete(format!("{base}/channels/{channel_id}/pins/{message_id}"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "unpinning an unpinned message 404s");
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_events
+         WHERE action = 'message.unpinned' AND target_id = $1",
+    )
+    .bind(&message_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 1, "the unpin audit row exists");
+
+    // ── bookmarks: per-user, private, idempotent ─────────────────────────
+    // Non-member bookmark -> 403 (B is not in the fresh channel).
+    let r = client
+        .post(format!("{base}/me/bookmarks"))
+        .bearer_auth(&b_access)
+        .json(&serde_json::json!({
+            "channel_id": channel_id,
+            "message_id": message_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        r.status(),
+        403,
+        "a non-member cannot bookmark in the channel"
+    );
+
+    // A bookmarks the message (201) then again (200 idempotent).
+    let r = client
+        .post(format!("{base}/me/bookmarks"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({
+            "channel_id": channel_id,
+            "message_id": message_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "A saves the message");
+    let r = client
+        .post(format!("{base}/me/bookmarks"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({
+            "channel_id": channel_id,
+            "message_id": message_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "re-save is idempotent 200");
+
+    // A's saved list: exactly the one item, with channel + message-lite.
+    let r = client
+        .get(format!("{base}/me/saved?limit=50"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let page: serde_json::Value = r.json().await.unwrap();
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "A has exactly one saved item");
+    assert_eq!(items[0]["channel"]["name"], ch_name);
+    assert_eq!(items[0]["message"]["id"], message_id);
+    assert_eq!(items[0]["message"]["body"], body_text);
+    assert_eq!(items[0]["message"]["author"], "It A");
+    assert!(items[0]["saved_at"].is_string());
+    assert!(page["next_before"].is_null(), "a short page has no cursor");
+
+    // B bookmarks the general message: isolation — B's list has only B's.
+    let r = client
+        .post(format!("{base}/me/bookmarks"))
+        .bearer_auth(&b_access)
+        .json(&serde_json::json!({
+            "channel_id": general_id,
+            "message_id": general_msg_id
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "B saves the general message");
+    let r = client
+        .get(format!("{base}/me/saved"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    let page: serde_json::Value = r.json().await.unwrap();
+    let b_items = page["items"].as_array().unwrap();
+    assert_eq!(b_items.len(), 1, "B sees only B's saved item");
+    assert_eq!(b_items[0]["channel"]["name"], "general");
+    assert_eq!(b_items[0]["message"]["id"], general_msg_id);
+
+    // A's list is untouched by B's save (per-user isolation).
+    let r = client
+        .get(format!("{base}/me/saved"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    let page: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        page["items"].as_array().unwrap().len(),
+        1,
+        "A still has one"
+    );
+
+    // Bogus message in channel -> 404.
+    let r = client
+        .post(format!("{base}/me/bookmarks"))
+        .bearer_auth(&a_access)
+        .json(&serde_json::json!({
+            "channel_id": channel_id,
+            "message_id": "01J5NOTAREALMESSAGEID0000000"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "bookmarking a foreign message 404s");
+
+    // B unbookmarks -> 204 -> B's list empty; again -> 404.
+    let r = client
+        .delete(format!(
+            "{base}/me/bookmarks?channel_id={general_id}&message_id={general_msg_id}"
+        ))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 204, "B removes the bookmark");
+    let r = client
+        .get(format!("{base}/me/saved"))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    let page: serde_json::Value = r.json().await.unwrap();
+    assert!(
+        page["items"].as_array().unwrap().is_empty(),
+        "B's list is empty"
+    );
+    let r = client
+        .delete(format!(
+            "{base}/me/bookmarks?channel_id={general_id}&message_id={general_msg_id}"
+        ))
+        .bearer_auth(&b_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "removing a missing bookmark 404s");
+
+    // Bookmarks are private: no audit rows were written for the saves —
+    // the invariant is that the target_type 'bookmark' never appears.
+    let n: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE target_type = 'bookmark'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(n, 0, "bookmarks write no audit rows");
+
+    // ── export after pin/unpin/bookmark churn: no coupling ──────────────
+    let r = client
+        .get(format!("{base}/channels/{channel_id}/export?format=json"))
+        .bearer_auth(&a_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "export still works after churn");
+    let doc: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        doc["message_count"], 1,
+        "history is unchanged by pins/bookmarks"
+    );
+}

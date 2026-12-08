@@ -3,7 +3,7 @@ import type { Channel, NotifyLevel } from "../types";
 import { useAuth } from "../auth";
 import type { WsPhase } from "../ws/client";
 import { Avatar } from "./Avatar";
-import { ChevronIcon, GearIcon } from "./icons";
+import { ChevronIcon, DownloadIcon, GearIcon } from "./icons";
 
 const LEVELS: { value: NotifyLevel; label: string }[] = [
   { value: "always", label: "Always notify" },
@@ -82,6 +82,30 @@ export function TopBar({
     }
   };
 
+  // C8b: export the channel's full history — fetch the attachment as a
+  // Blob and hand it to a download link. The filename mirrors the
+  // server's Content-Disposition ({channel}.{json|md}); channel names are
+  // slug-safe by construction (server-side name validation).
+  const exportChannel = async (format: "json" | "markdown") => {
+    setMenuOpen(false);
+    setBusy(true);
+    try {
+      const blob = await api.channelExport(channel.id, format);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `${channel.name}.${format === "json" ? "json" : "md"}`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch {
+      // transient: the user can re-open the menu and retry
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const live = wsPhase === "open" || wsPhase === "resuming";
   const online = presence ?? [];
   const shown = online.slice(0, 3);
@@ -126,6 +150,29 @@ export function TopBar({
                 {level === l.value && <span className="text-[10px]">✓</span>}
               </button>
             ))}
+            {/* C8b: full-history export (member-gated server-side). */}
+            <div className="mx-1 my-1.5 border-t border-shell-600/40" />
+            <p className="px-2 pb-1 pt-1 text-[10px] font-semibold tracking-wider text-ink-700 uppercase">
+              Export
+            </p>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void exportChannel("json")}
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink-300 transition-colors hover:bg-shell-750 disabled:opacity-50"
+            >
+              <DownloadIcon className="h-3.5 w-3.5 text-ink-700" />
+              Export as JSON
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void exportChannel("markdown")}
+              className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-ink-300 transition-colors hover:bg-shell-750 disabled:opacity-50"
+            >
+              <DownloadIcon className="h-3.5 w-3.5 text-ink-700" />
+              Export as Markdown
+            </button>
             {channel.team_id !== null && (
               <>
                 <div className="mx-1 my-1.5 border-t border-shell-600/40" />

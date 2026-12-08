@@ -2,7 +2,7 @@ import type { FileAttachment, Message } from "../types";
 import { useAuth } from "../auth";
 import { formatBytes, formatTime } from "../util";
 import { Avatar } from "./Avatar";
-import { DocIcon, ThreadIcon } from "./icons";
+import { BookmarkIcon, DocIcon, PinIcon, ThreadIcon } from "./icons";
 
 /** C4: hover quick-reaction bar (fixed set; an emoji picker is C8 polish). */
 export const QUICK_REACTIONS = ["👍", "👏", "❤️", "👀", "🎉", "✅"];
@@ -22,6 +22,12 @@ export function MessageRow({
   onOpenThread,
   onToggleReaction,
   threadUnread = false,
+  // C8b: optional hover actions — the main channel list passes them, the
+  // thread pane keeps its bar minimal (its rows still react/reply).
+  isAdmin = false,
+  saved = false,
+  onToggleSave,
+  onPin,
 }: {
   message: Message;
   authorName: string;
@@ -35,6 +41,14 @@ export function MessageRow({
   onToggleReaction: (m: Message, emoji: string) => void;
   /** C4: new replies arrived since this row was last viewed. */
   threadUnread?: boolean;
+  /** C8b: the caller may pin messages in this channel (admin). */
+  isAdmin?: boolean;
+  /** C8b: this message is in the caller's saved list (filled bookmark). */
+  saved?: boolean;
+  /** C8b: toggle the save (optimistic; the server is idempotent). */
+  onToggleSave?: (m: Message) => void;
+  /** C8b: pin this message to the channel (admin only). */
+  onPin?: (m: Message) => void;
 }) {
   const reactions = message.reactions ?? [];
   const isRoot = message.thread_root_id === null;
@@ -212,6 +226,37 @@ export function MessageRow({
             className="ml-0.5 flex items-center rounded-md px-1.5 py-0.5 text-ink-500 transition-colors hover:bg-shell-700 hover:text-ink-300"
           >
             <ThreadIcon className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {/* C8b: save (bookmark) — everyone; pin — admins only. Both are
+            local+API state (no WS push), so the parent reconciles. */}
+        <span className="mx-0.5 h-4 w-px bg-shell-600/60" />
+        <button
+          type="button"
+          disabled={message.seq < 0}
+          title={saved ? "Remove from saved" : "Save"}
+          onClick={(ev) => {
+            ev.stopPropagation();
+            onToggleSave?.(message);
+          }}
+          className={`flex items-center rounded-md px-1.5 py-0.5 transition-colors hover:bg-shell-700 disabled:opacity-40 ${
+            saved ? "text-brand-300" : "text-ink-500 hover:text-ink-300"
+          }`}
+        >
+          <BookmarkIcon className="h-3.5 w-3.5" filled={saved} />
+        </button>
+        {isAdmin && (
+          <button
+            type="button"
+            disabled={message.seq < 0}
+            title="Pin to channel"
+            onClick={(ev) => {
+              ev.stopPropagation();
+              onPin?.(message);
+            }}
+            className="flex items-center rounded-md px-1.5 py-0.5 text-ink-500 transition-colors hover:bg-shell-700 hover:text-ink-300 disabled:opacity-40"
+          >
+            <PinIcon className="h-3.5 w-3.5" />
           </button>
         )}
       </div>

@@ -10,8 +10,8 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 use crate::{
-    admin, admin_audit, auth_api, files_api, hub::Hub, ldap, messages, metrics::Metrics,
-    notifications, oidc, requests, scim, sessions::Sessions, sso, static_srv, ws,
+    admin, admin_audit, auth_api, export, files_api, hub::Hub, ldap, messages, metrics::Metrics,
+    notifications, oidc, pins, requests, scim, sessions::Sessions, sso, static_srv, ws,
 };
 
 /// Shared application state, passed to every handler via axum State.
@@ -204,6 +204,20 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
                 get(messages::get_thread_replies),
             )
             .route("/channels/{id}/read", post(messages::post_read))
+            // C8b: channel export (member-gated, JSON/Markdown, 50k cap)
+            // + channel pins (admin-managed, member-readable) + per-user
+            // bookmarks / saved items (self, private, unaudited).
+            .route("/channels/{id}/export", get(export::export_channel))
+            .route("/channels/{id}/pins", get(pins::list_pins))
+            .route(
+                "/channels/{id}/pins/{message_id}",
+                post(pins::pin_message).delete(pins::unpin_message),
+            )
+            .route(
+                "/me/bookmarks",
+                post(pins::add_bookmark).delete(pins::remove_bookmark),
+            )
+            .route("/me/saved", get(pins::list_saved))
             .route(
                 "/messages/{id}/reactions",
                 post(messages::toggle_reaction).delete(messages::remove_reaction),

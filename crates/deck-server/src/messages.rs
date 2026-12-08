@@ -48,7 +48,10 @@ pub struct MessageJson {
     pub created_at: DateTime<Utc>,
 }
 
-type MessageRow = (
+/// The bare message row shape shared by every list query in this module.
+/// `pub(crate)` so the C8b export can fetch full history with the same row
+/// shape instead of duplicating the column list.
+pub(crate) type MessageRow = (
     String,
     Uuid,
     i64,
@@ -59,8 +62,8 @@ type MessageRow = (
 );
 
 /// A bare row; reactions/counts are attached in batched follow-up queries
-/// (one per page, not one per row).
-fn row_to_json(row: MessageRow) -> MessageJson {
+/// (one per page, not one per row). `pub(crate)` for the C8b export.
+pub(crate) fn row_to_json(row: MessageRow) -> MessageJson {
     MessageJson {
         id: row.0,
         channel_id: row.1,
@@ -76,7 +79,8 @@ fn row_to_json(row: MessageRow) -> MessageJson {
 }
 
 /// Batch-load reactions for a page of message ids (one indexed query).
-async fn reactions_for(
+/// `pub(crate)` for the C8b export.
+pub(crate) async fn reactions_for(
     pool: &PgPool,
     ids: &[String],
 ) -> Result<std::collections::HashMap<String, Vec<ReactionJson>>, ApiError> {
@@ -106,8 +110,9 @@ async fn reactions_for(
 }
 
 /// Reply counts for a page of root messages (one indexed query; a root with
-/// zero replies is simply absent from the map).
-async fn reply_counts_for(
+/// zero replies is simply absent from the map). `pub(crate)` for the C8b
+/// export.
+pub(crate) async fn reply_counts_for(
     pool: &PgPool,
     channel_id: Uuid,
     root_ids: &[String],
@@ -167,8 +172,9 @@ type ChannelRow = (
     i64,
 );
 
-/// Resolve the Bearer token to a user id, or 401.
-fn user_from_token(state: &AppState, token: &str) -> Result<Uuid, ApiError> {
+/// Resolve the Bearer token to a user id, or 401. `pub(crate)` so the C8b
+/// export/pins handlers share the exact same 401 wording.
+pub(crate) fn user_from_token(state: &AppState, token: &str) -> Result<Uuid, ApiError> {
     state
         .sessions
         .lookup(token)

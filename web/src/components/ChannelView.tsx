@@ -2,12 +2,13 @@ import { useCallback, useEffect, useRef, useState, type DragEvent } from "react"
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
-import type { Channel, Message, ReactionEventBody, WsFrame } from "../types";
+import type { Channel, ChannelPin, Message, ReactionEventBody, WsFrame } from "../types";
 import type { ChannelHandler } from "./Shell";
 import { Composer } from "./Composer";
 import { MessageRow } from "./MessageRow";
 import { ThreadPane } from "./ThreadPane";
 import { useAttachments } from "./useAttachments";
+import { ChevronIcon, CloseIcon, PinIcon } from "./icons";
 
 const PAGE_SIZE = 100;
 const THREAD_PAGE_LIMIT = 100;
@@ -118,6 +119,11 @@ export function ChannelView({
   const [reloadNonce, setReloadNonce] = useState(0);
   // C4: the open thread pane (null = closed); replies are live-merged here.
   const [thread, setThread] = useState<ThreadState | null>(null);
+  // C8b: channel pins (strip above the list) + the collapsed state of it.
+  const [pins, setPins] = useState<ChannelPin[]>([]);
+  const [pinsOpen, setPinsOpen] = useState(true);
+  /** C8b: the caller's saved items, keyed `${channel_id}:${message_id}`. */
+  const [savedKeys, setSavedKeys] = useState<ReadonlySet<string>>(new Set());
   // C5: composer attachments (paperclip + drops on the list/composer).
   const attachments = useAttachments();
   const [dropActive, setDropActive] = useState(false);
@@ -174,6 +180,46 @@ export function ChannelView({
       cancelled = true;
     };
   }, [channel.id, api, subscribe, reloadNonce]);
+
+  // C8b: channel pins — fetched on join and on manual reload (a pinned
+  // message may have been deleted since, or vice versa). No WS push for
+  // pins (deliberate v1 decision — see types.ts / pins.rs).
+  useEffect(() => {
+    let cancelled = false;
+    setPins([]);
+    api
+      .listPins(channel.id)
+      .then((v) => {
+        if (!cancelled) setPins(v.pins);
+      })
+      .catch(() => {
+        // non-fatal: the strip simply stays empty
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, channel.id, reloadNonce]);
+
+  // C8b: which messages the caller has saved (drives the filled bookmark).
+  // One capped page of /me/saved (200 = the server max, all channels);
+  // saves older than that window just render unfilled until they re-enter
+  // it — the toggle stays correct either way (server is idempotent).
+  useEffect(() => {
+    let cancelled = false;
+    setSavedKeys(new Set());
+    api
+      .listSaved({ limit: 200 })
+      .then((page) => {
+        if (cancelled) return;
+        setSavedKeys(new Set(page.items.map((i) => `${i.channel.id}:${i.message.id}`)));
+      })
+      .catch(() => {
+        // non-fatal: bookmarks just render unfilled
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
 
   // Live WS frames + gap recovery for this channel.
   useEffect(() => {
@@ -472,6 +518,59 @@ export function ChannelView({
     [api, user],
   );
 
+  // C8b: save (bookmark) toggle — optimistic against the local set, rolled
+  // back on failure. The server is idempotent in both directions (200 vs
+  // 201/204), so no reconciliation pass is needed after the round trip.
+  const toggleSave = useCallback(
+    (m: Message) => {
+      if (m.seq < 0) return; // temp rows have no server id yet
+      const key = `${channel.id}:${m.id}`;
+      const wasSaved = savedKeys.has(key);
+      const apply = (on: boolean) =>
+        setSavedKeys((s) => {
+          const next = new Set(s);
+          if (on) next.add(key);
+          else next.delete(key);
+          return next;
+        });
+      apply(!wasSaved);
+      const op = wasSaved
+        ? api.unsaveMessage(channel.id, m.id)
+        : api.saveMessage(channel.id, m.id);
+      void op.catch(() => apply(wasSaved));
+    },
+    [api, channel.id, savedKeys],
+  );
+
+  // C8b: pin (admin) — rare and deliberate, so append only once the server
+  // confirms (201 create; 200 when already pinned — dedupe either way).
+  const pinMessage = useCallback(
+    (m: Message) => {
+      if (m.seq < 0) return;
+      void api
+        .pinMessage(channel.id, m.id)
+        .then((pin) =>
+          setPins((p) => (p.some((x) => x.message_id === pin.message_id) ? p : [...p, pin])),
+        )
+        .catch(() => {
+          // transient: the button stays, the user can retry
+        });
+    },
+    [api, channel.id],
+  );
+
+  // C8b: unpin (admin) — optimistic removal, restored on failure.
+  const unpin = useCallback(
+    (messageId: string) => {
+      const prev = pins;
+      setPins((p) => p.filter((x) => x.message_id !== messageId));
+      api
+        .unpinMessage(channel.id, messageId)
+        .catch(() => setPins(prev));
+    },
+    [api, channel.id, pins],
+  );
+
   if (loading) {
     return (
       <div className="flex flex-1 items-center justify-center bg-shell-900 text-sm text-ink-700">
@@ -524,6 +623,77 @@ export function ChannelView({
           {loadingOlder && (
             <div className="shrink-0 px-4 pt-3 text-xs text-ink-700">Loading older messages…</div>
           )}
+          {/* C8b: the pinned strip — collapsible, above the message list.
+              Clicking a row jumps to the message (pages back if needed);
+              admins get an unpin per row. */}
+          {pins.length > 0 && (
+            <div className="shrink-0 border-b border-shell-600/30 bg-shell-850/80">
+              <button
+                type="button"
+                onClick={() => setPinsOpen((o) => !o)}
+                className="flex w-full items-center gap-2 px-4 py-2 text-left"
+                title={pinsOpen ? "Collapse pinned" : "Expand pinned"}
+              >
+                <PinIcon className="h-3.5 w-3.5 shrink-0 text-brand-300" />
+                <span className="text-xs font-semibold text-ink-300">
+                  Pinned ({pins.length})
+                </span>
+                <ChevronIcon
+                  className={`ml-auto h-3.5 w-3.5 shrink-0 text-ink-700 transition-transform ${
+                    pinsOpen ? "" : "-rotate-90"
+                  }`}
+                />
+              </button>
+              {pinsOpen && (
+                <ul className="max-h-40 overflow-y-auto px-1 pb-1.5">
+                  {pins.map((p) => {
+                    const m = messages.find((x) => x.id === p.message_id) ?? null;
+                    return (
+                      <li
+                        key={p.message_id}
+                        className="flex items-center gap-2 rounded-md px-2 py-1 transition-colors hover:bg-shell-800"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setFocusTarget(p.message_id)}
+                          className="min-w-0 flex-1 text-left"
+                          title="Jump to message"
+                        >
+                          <span className="block truncate text-xs text-ink-300">
+                            {m ? (
+                              <>
+                                <span className="font-medium text-ink-200">
+                                  {names.get(m.user_id) ?? "Unknown"}
+                                </span>{" "}
+                                —{" "}
+                                {m.body.trim() === ""
+                                  ? "(no text)"
+                                  : m.body.replace(/\s+/g, " ").slice(0, 120)}
+                              </>
+                            ) : (
+                              <span className="text-ink-700 italic">
+                                older than the loaded window — click to load
+                              </span>
+                            )}
+                          </span>
+                        </button>
+                        {user?.role === "admin" && (
+                          <button
+                            type="button"
+                            onClick={() => void unpin(p.message_id)}
+                            title="Unpin"
+                            className="shrink-0 rounded p-1 text-ink-700 transition-colors hover:bg-shell-700 hover:text-danger-300"
+                          >
+                            <CloseIcon className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+          )}
           <div
             className="relative min-h-0 flex-1"
             onDragOver={onListDragOver}
@@ -555,6 +725,11 @@ export function ChannelView({
                     m.thread_reply_count > 0 &&
                     (threadSeenRef.current.get(m.id) ?? m.thread_reply_count) < m.thread_reply_count
                   }
+                  // C8b: hover save + pin (pin rendered only for admins).
+                  isAdmin={user?.role === "admin"}
+                  saved={savedKeys.has(`${channel.id}:${m.id}`)}
+                  onToggleSave={toggleSave}
+                  onPin={pinMessage}
                 />
               )}
               initialTopMostItemIndex={Math.max(0, messages.length - 1)}

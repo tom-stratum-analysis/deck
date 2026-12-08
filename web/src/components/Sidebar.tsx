@@ -1,10 +1,10 @@
 import type { Channel } from "../types";
 import { useAuth } from "../auth";
 import { Avatar } from "./Avatar";
-import { LightbulbIcon, LogoMark, LogoutIcon, ShieldIcon } from "./icons";
+import { BookmarkIcon, LightbulbIcon, LogoMark, LogoutIcon, ShieldIcon } from "./icons";
 
-/** C6/C8a: the main panes the Sidebar can switch to. */
-export type MainView = "channels" | "admin" | "requests";
+/** C6/C8a/C8b: the main panes the Sidebar can switch to. */
+export type MainView = "channels" | "admin" | "requests" | "saved";
 
 function sortChannels(channels: Channel[]): Channel[] {
   // 'general' pinned first, other company-wide channels next, then team
@@ -112,6 +112,23 @@ export function Sidebar({
             className={`h-3.5 w-3.5 ${view === "requests" ? "text-brand-300" : "text-ink-700"}`}
           />
           <span className="font-medium">Requests</span>
+        </button>
+        {/* C8b: Saved is personal (per-user bookmarks) — visible to everyone. */}
+        <button
+          type="button"
+          onClick={() => onView?.(view === "saved" ? "channels" : "saved")}
+          title="Your saved messages"
+          className={`flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm transition-colors ${
+            view === "saved"
+              ? "bg-shell-700/70 text-ink-100"
+              : "text-ink-500 hover:bg-shell-750 hover:text-ink-300"
+          }`}
+        >
+          <BookmarkIcon
+            filled={view === "saved"}
+            className={`h-3.5 w-3.5 ${view === "saved" ? "text-brand-300" : "text-ink-700"}`}
+          />
+          <span className="font-medium">Saved</span>
         </button>
         {isAdmin && (
           <button
