@@ -4,7 +4,9 @@
 //! `deck init` runs the first-run setup wizard.
 
 mod app;
+mod auth;
 mod config;
+mod db;
 mod envfile;
 mod init;
 mod validate;
@@ -61,6 +63,34 @@ async fn serve() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+
+    // Connect to Postgres and apply migrations BEFORE binding the socket, so
+    // a server that cannot reach its database never half-starts.
+    let pg_url = match std::env::var("DECK_POSTGRES_URL") {
+        Ok(u) if !u.is_empty() => u,
+        _ => {
+            eprintln!(
+                "error: DECK_POSTGRES_URL is not set — run `deck init` or set it in deck.env"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = validate::postgres_url(&pg_url) {
+        eprintln!("error: {e}");
+        return ExitCode::FAILURE;
+    }
+    let pool = match db::connect(&pg_url).await {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: cannot connect to Postgres: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = db::migrate(&pool).await {
+        eprintln!("error: database migrations failed: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!("database migrations up to date");
 
     let addr = SocketAddr::new(config.host, config.port);
     match tokio::net::TcpListener::bind(addr).await {

@@ -1,0 +1,63 @@
+//! Postgres access: connection pool, embedded migration runner, and the
+//! structural core-team join.
+//!
+//! Queries are runtime-checked (sqlx::query / query_scalar) — the
+//! compile-time `query!` macro is intentionally not used.
+//!
+//! `create_user_with_core_membership` is consumed by registration (C6 admin
+//! console / C7 SSO provisioning); keep the surface warning-free until then.
+#![allow(dead_code)]
+
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{migrate::MigrateError, PgPool};
+use uuid::Uuid;
+
+/// Default pool size: one Postgres, stateless app tier.
+const MAX_CONNECTIONS: u32 = 10;
+
+/// Connect to Postgres at `url` and open the pool.
+pub async fn connect(url: &str) -> Result<PgPool, sqlx::Error> {
+    PgPoolOptions::new()
+        .max_connections(MAX_CONNECTIONS)
+        .connect(url)
+        .await
+}
+
+/// Run the embedded migrations (crates/deck-server/migrations). Idempotent.
+pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
+    sqlx::migrate!().run(pool).await
+}
+
+/// Create a user and, in the SAME transaction, their permanent core
+/// membership — the structural core-team join (see 0001_core.sql).
+///
+/// If either insert fails the whole transaction rolls back, so a user without
+/// a core membership can never exist; and the trigger on core_membership
+/// makes the row immutable once committed.
+pub async fn create_user_with_core_membership(
+    pool: &PgPool,
+    email: &str,
+    display_name: &str,
+    password_hash: &str,
+) -> Result<Uuid, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    let user_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (email, display_name, password_hash)
+         VALUES ($1, $2, $3)
+         RETURNING id",
+    )
+    .bind(email)
+    .bind(display_name)
+    .bind(password_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("INSERT INTO core_membership (user_id) VALUES ($1)")
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(user_id)
+}

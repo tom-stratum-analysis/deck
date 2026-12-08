@@ -5,6 +5,22 @@ on: [push, pull_request]
 jobs:
   ci:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: deck
+          POSTGRES_PASSWORD: "deck"
+          POSTGRES_DB: deck
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --start-period 10s
+          --timeout 30s
+          --retries 5
+    env:
+      DECK_TEST_PG_URL: postgres://deck:***@127.0.0.1:5432/deck
     steps:
       - uses: actions/checkout@v4
         with:
