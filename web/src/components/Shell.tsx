@@ -44,6 +44,9 @@ export function Shell() {
   const [channelsError, setChannelsError] = useState<string | null>(null);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [names, setNames] = useState<ReadonlyMap<string, string>>(new Map());
+  // C9: bot identities (user ids flagged is_bot in the directory) — drives
+  // the BOT badge + slate avatar in ChannelView/ThreadPane.
+  const [botIds, setBotIds] = useState<ReadonlySet<string>>(new Set());
   const [wsPhase, setWsPhase] = useState<WsPhase>("connecting");
   const [rateLimited, setRateLimited] = useState(false);
   // C4: per-channel unread state (initialized from GET /channels, then kept
@@ -84,6 +87,11 @@ export function Shell() {
   bellOpenRef.current = bellOpen;
   /** Typing timestamps (channel -> user -> last-seen ms) for 3 s decay. */
   const typingTimesRef = useRef<Map<string, Map<string, number>>>(new Map());
+  /** C9: mirror of the directory size, for the re-fetch-on-return guard. */
+  const namesRef = useRef<ReadonlyMap<string, string>>(new Map());
+  namesRef.current = names;
+  /** C9: the view before the latest one (re-fetch only on real transitions). */
+  const prevViewRef = useRef<MainView>("channels");
   /** Mark-read coalescing: newest seq per channel, flushed as one POST batch. */
   const readQueuedRef = useRef<Map<string, number>>(new Map());
   const readTimerRef = useRef<number | null>(null);
@@ -97,6 +105,9 @@ export function Shell() {
         if (cancelled) return;
         setChannels(chs);
         setNames(new Map(dir.map((d: DirectoryUser) => [d.id, d.display_name] as [string, string])));
+        // C9: seed the bot set from the same directory fetch (is_bot rides
+        // on each row — one request, no extra round trip).
+        setBotIds(new Set(dir.filter((d: DirectoryUser) => d.is_bot).map((d) => d.id)));
         // C4: seed unread state from the list (single source: the server's
         // last_message_seq / last_read_seq annotation).
         setUnreadMeta(
@@ -117,6 +128,31 @@ export function Shell() {
       cancelled = true;
     };
   }, [api]);
+
+  // C9: re-seed the directory (names + bot set) when COMING BACK to the
+  // channel view — a bot created in the admin console appears in the
+  // channel immediately (the directory is the client's only source of
+  // is_bot). Guarded: only on a real transition, and only once the first
+  // directory load has landed (no double-fetch at startup).
+  useEffect(() => {
+    const was = prevViewRef.current;
+    prevViewRef.current = view;
+    if (view !== "channels" || was === "channels" || namesRef.current.size === 0) return;
+    let cancelled = false;
+    api
+      .users()
+      .then((dir) => {
+        if (cancelled) return;
+        setNames(new Map(dir.map((d) => [d.id, d.display_name] as [string, string])));
+        setBotIds(new Set(dir.filter((d) => d.is_bot).map((d) => d.id)));
+      })
+      .catch(() => {
+        // non-fatal: the previous directory stays put
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, view]);
 
   // C6: seed the bell with the most recent notifications + the unread total.
   useEffect(() => {
@@ -659,6 +695,8 @@ export function Shell() {
               typingUsers={typingNames}
               sendTyping={sendTyping}
               focusRequest={focusRequest}
+              // C9: bot badge + slash-command composer.
+              botIds={botIds}
             />
           </>
         ) : (

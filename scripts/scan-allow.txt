@@ -20,6 +20,12 @@ crates/deck-server/src/auth_api.rs email
 # no real addresses.
 crates/deck-server/tests/db.rs email
 
+# bots.rs + gateway.rs bot-identity fixtures: the 'bot-<slug>@bots.local'
+# placeholder derived from the bot name — .local is a reserved TLD (RFC 6762),
+# never a real mailbox.
+crates/deck-server/src/bots.rs email
+crates/deck-server/tests/gateway.rs email
+
 # files_api.rs unit-test fixtures: synthetic path strings only (no real users
 # or machines), used to exercise filename sanitization.
 crates/deck-server/src/files_api.rs localpath

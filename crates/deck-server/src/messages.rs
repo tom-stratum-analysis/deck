@@ -204,6 +204,93 @@ pub async fn ensure_member(pool: &PgPool, channel_id: Uuid, user_id: Uuid) -> Re
     Ok(())
 }
 
+/// C9: the send-path permission check with the bot carve-out. Same as
+/// [`ensure_member`] EXCEPT that an `is_bot` sender (looked up once, in the
+/// same query) may post into ANY channel: bots are company-wide internal
+/// tools (CI, status, monitoring) that a bot-token holder points at a
+/// channel by name — they are never "members" in the `channel_members`
+/// sense.
+///
+/// Security posture: only a valid webhook token can act as a bot user
+/// (token auth is a separate scheme from human sessions — see `bots`), and
+/// a bot's password is an unguessable random hash, so a human can neither
+/// log in as a bot nor obtain a bot session. Humans are checked exactly as
+/// before.
+pub async fn ensure_member_or_bot(
+    pool: &PgPool,
+    channel_id: Uuid,
+    user_id: Uuid,
+) -> Result<(), ApiError> {
+    let (exists, members, is_bot): (bool, i64, bool) = sqlx::query_as(
+        "SELECT c.id IS NOT NULL,
+                count(m.user_id),
+                COALESCE((SELECT is_bot FROM users WHERE id = $2), false)
+         FROM channels c
+         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.user_id = $2
+         WHERE c.id = $1",
+    )
+    .bind(channel_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    if !exists {
+        return Err(ApiError::not_found("channel not found"));
+    }
+    if members == 0 && !is_bot {
+        return Err(ApiError::forbidden("you are not a member of this channel"));
+    }
+    Ok(())
+}
+
+/// C9: thread-root validation (C4 rules) shared by human posts and the bot
+/// webhook: the root must exist in THIS channel (404) and threads are flat
+/// — a reply cannot anchor a thread of its own (400). The FK check on
+/// insert stays as a safety net.
+pub(crate) async fn validate_thread_root(
+    pool: &PgPool,
+    channel_id: Uuid,
+    root_id: &str,
+) -> Result<(), ApiError> {
+    let (root_count, root_is_reply): (i64, i64) = sqlx::query_as(
+        "SELECT count(*), count(*) FILTER (WHERE thread_root_id IS NOT NULL)
+         FROM messages
+         WHERE id = $1 AND channel_id = $2",
+    )
+    .bind(root_id)
+    .bind(channel_id)
+    .fetch_one(pool)
+    .await?;
+    if root_count == 0 {
+        return Err(ApiError::not_found("thread root not found in this channel"));
+    }
+    if root_is_reply > 0 {
+        return Err(ApiError::bad_request(
+            "cannot reply inside a thread reply (threads are one level deep)",
+        ));
+    }
+    Ok(())
+}
+
+/// C9: the shared `message` WS envelope for a freshly committed row, used
+/// by post_message, the bot webhook, and the reminder sweep so the
+/// broadcast shape lives in exactly one place (NO new WS kind — a bot or
+/// reminder post is an ordinary channel message to the client).
+pub fn message_envelope(
+    channel_id: Uuid,
+    seq: i64,
+    created_at: DateTime<Utc>,
+    message: &MessageJson,
+) -> Result<Envelope, ApiError> {
+    Ok(Envelope {
+        r#type: "message".into(),
+        channel_id,
+        seq,
+        ts_ms: created_at.timestamp_millis(),
+        body: serde_json::to_value(message)
+            .map_err(|_| ApiError::internal("cannot serialize message"))?,
+    })
+}
+
 /// POST /channels/:id/messages — assign seq in a tx, commit, then broadcast.
 pub async fn post_message(
     State(state): State<AppState>,
@@ -237,29 +324,16 @@ pub async fn post_message(
             "body exceeds {MAX_MESSAGE_LEN} chars"
         )));
     }
-    ensure_member(&state.pool, channel_id, user_id).await?;
+    // C9: bots (is_bot senders, authenticated by webhook token in bots.rs)
+    // bypass channel membership — company-wide internal tools; humans are
+    // checked exactly as before.
+    ensure_member_or_bot(&state.pool, channel_id, user_id).await?;
 
     // Thread-root validation (C4): the root must exist in THIS channel
     // (404), and threads are flat — a reply cannot anchor a thread of its
     // own (400). The FK check below stays as a safety net.
     if let Some(root_id) = &thread_root_id {
-        let (root_count, root_is_reply): (i64, i64) = sqlx::query_as(
-            "SELECT count(*), count(*) FILTER (WHERE thread_root_id IS NOT NULL)
-             FROM messages
-             WHERE id = $1 AND channel_id = $2",
-        )
-        .bind(root_id)
-        .bind(channel_id)
-        .fetch_one(&state.pool)
-        .await?;
-        if root_count == 0 {
-            return Err(ApiError::not_found("thread root not found in this channel"));
-        }
-        if root_is_reply > 0 {
-            return Err(ApiError::bad_request(
-                "cannot reply inside a thread reply (threads are one level deep)",
-            ));
-        }
+        validate_thread_root(&state.pool, channel_id, root_id).await?;
     }
 
     // INSERT-then-broadcast: seq comes from next_channel_seq() (per-channel
@@ -363,14 +437,7 @@ pub async fn post_message(
         .fetch_add(1, Ordering::SeqCst);
     state.hub.publish(
         channel_id,
-        Envelope {
-            r#type: "message".into(),
-            channel_id,
-            seq,
-            ts_ms: created_at.timestamp_millis(),
-            body: serde_json::to_value(&message)
-                .map_err(|_| ApiError::internal("cannot serialize message"))?,
-        },
+        message_envelope(channel_id, seq, created_at, &message)?,
     );
     // C6: user-scoped notification events on the USER lane (seq 0, never
     // touches the channel ring). Published only after the commit, so no

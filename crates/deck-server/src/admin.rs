@@ -71,6 +71,7 @@ type AdminUserRow = (
     bool,
     Option<DateTime<Utc>>,
     DateTime<Utc>,
+    bool,
     i64,
 );
 
@@ -85,6 +86,7 @@ pub async fn list_users_admin(
     let rows: Vec<AdminUserRow> = sqlx::query_as(
         "SELECT u.id, u.email, u.display_name, u.role, u.disabled_at,
                 u.must_change_password, u.last_login_at, u.created_at,
+                u.is_bot,
                 (SELECT count(*) FROM memberships m WHERE m.user_id = u.id)
          FROM users u
          WHERE lower(u.email) LIKE '%' || lower($1) || '%'
@@ -107,7 +109,8 @@ pub async fn list_users_admin(
                 "must_change_password": r.5,
                 "last_login_at": r.6,
                 "created_at": r.7,
-                "member_count": r.8,
+                "is_bot": r.8,
+                "member_count": r.9,
             })
         })
         .collect::<Vec<_>>();

@@ -28,6 +28,8 @@ export function MessageRow({
   saved = false,
   onToggleSave,
   onPin,
+  // C9: bot identity (BOT chip next to the name, slate avatar).
+  isBot = false,
 }: {
   message: Message;
   authorName: string;
@@ -49,6 +51,8 @@ export function MessageRow({
   onToggleSave?: (m: Message) => void;
   /** C8b: pin this message to the channel (admin only). */
   onPin?: (m: Message) => void;
+  /** C9: the author is a bot identity. */
+  isBot?: boolean;
 }) {
   const reactions = message.reactions ?? [];
   const isRoot = message.thread_root_id === null;
@@ -89,12 +93,21 @@ export function MessageRow({
 
   return (
     <div className="group relative flex gap-3 px-4 py-1.5 transition-colors hover:bg-shell-850/70">
-      <Avatar id={message.user_id} name={authorName} />
+      <Avatar id={message.user_id} name={authorName} isBot={isBot} />
       <div className="min-w-0 flex-1 pt-0.5">
         <div className="flex items-baseline gap-2">
           <span className={`truncate text-[13px] font-semibold ${isMine ? "text-brand-300" : "text-ink-100"}`}>
             {authorName}
           </span>
+          {isBot && (
+            // C9: the BOT chip — bots are company systems, never people.
+            <span
+              className="shrink-0 rounded border border-brand-500/40 bg-brand-900/40 px-1 py-px text-[9px] font-bold tracking-wider text-brand-300"
+              title="Bot"
+            >
+              BOT
+            </span>
+          )}
           <span className="shrink-0 text-[11px] tabular-nums text-ink-700">
             {formatTime(message.created_at)}
           </span>

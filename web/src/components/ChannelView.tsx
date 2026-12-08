@@ -92,6 +92,8 @@ export function ChannelView({
   typingUsers,
   sendTyping,
   focusRequest,
+  // C9: bot identities (BOT badge + slate avatar on their messages).
+  botIds,
 }: {
   channel: Channel;
   /** user_id -> display_name (session-level directory). */
@@ -107,8 +109,11 @@ export function ChannelView({
   sendTyping: (channelId: string, on: boolean) => void;
   /** C6: jump-to-message request (notification click); nonce re-triggers it. */
   focusRequest?: { messageId: string; nonce: number } | null;
+  /** C9: user ids flagged is_bot in the directory. */
+  botIds?: ReadonlySet<string>;
 }) {
   const { api, user } = useAuth();
+  const isBot = (id: string) => botIds?.has(id) ?? false;
   const [messages, setMessages] = useState<Message[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -730,6 +735,8 @@ export function ChannelView({
                   saved={savedKeys.has(`${channel.id}:${m.id}`)}
                   onToggleSave={toggleSave}
                   onPin={pinMessage}
+                  // C9: bot badge (bots post as ordinary channel messages).
+                  isBot={isBot(m.user_id)}
                 />
               )}
               initialTopMostItemIndex={Math.max(0, messages.length - 1)}
@@ -754,6 +761,8 @@ export function ChannelView({
           onTyping={(on) => sendTyping(channel.id, on)}
           attachments={attachments}
           api={api}
+          // C9: '/' drafts run as slash commands in this channel.
+          channelId={channel.id}
         />
       </div>
       {thread && activeChannelRoot && (
@@ -768,6 +777,8 @@ export function ChannelView({
           onClose={closeThread}
           onSendReply={(b, f) => void sendReply(b, f)}
           onToggleReaction={toggleReaction}
+          // C9: bot badge inside threads too.
+          botIds={botIds}
         />
       )}
     </div>

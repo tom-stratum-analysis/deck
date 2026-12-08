@@ -30,6 +30,10 @@ pub struct UserJson {
     pub role: String,
     /// C6: true until the first password change (admin-invited accounts).
     pub must_change_password: bool,
+    /// C9: true for bot identities (web renders a BOT badge; bots can
+    /// never log in, so this field never matters to their own session).
+    #[serde(default)]
+    pub is_bot: bool,
 }
 
 #[derive(Serialize)]
@@ -81,20 +85,21 @@ fn user_from_token(state: &AppState, token: &str) -> Result<Uuid, ApiError> {
 }
 
 pub async fn fetch_user(pool: &PgPool, id: Uuid) -> Result<UserJson, ApiError> {
-    let row: Option<(String, String, String, bool)> = sqlx::query_as(
-        "SELECT email, display_name, role, must_change_password
+    let row: Option<(String, String, String, bool, bool)> = sqlx::query_as(
+        "SELECT email, display_name, role, must_change_password, is_bot
          FROM users WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
     .await?;
     row.map(
-        |(email, display_name, role, must_change_password)| UserJson {
+        |(email, display_name, role, must_change_password, is_bot)| UserJson {
             id,
             email,
             display_name,
             role,
             must_change_password,
+            is_bot,
         },
     )
     .ok_or_else(|| ApiError::not_found("user not found"))
@@ -460,14 +465,21 @@ pub async fn list_users(
     Bearer(token): Bearer,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     user_from_token(&state, &token)?;
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        "SELECT id, display_name FROM users ORDER BY display_name COLLATE \"C\", id",
+    // C9: the directory carries is_bot so the web can render the BOT badge
+    // next to bot-authored messages (names only — no other bot detail).
+    let rows: Vec<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT id, display_name, is_bot
+         FROM users ORDER BY display_name COLLATE \"C\", id",
     )
     .fetch_all(&state.pool)
     .await?;
     let users = rows
         .into_iter()
-        .map(|(id, display_name)| serde_json::json!({ "id": id, "display_name": display_name }))
+        .map(
+            |(id, display_name, is_bot)| {
+                serde_json::json!({ "id": id, "display_name": display_name, "is_bot": is_bot })
+            },
+        )
         .collect::<Vec<_>>();
     Ok(Json(serde_json::json!({ "users": users })))
 }
@@ -484,6 +496,7 @@ mod tests {
             display_name: "A B".into(),
             role: "member".into(),
             must_change_password: false,
+            is_bot: false,
         };
         let v = serde_json::to_value(&u).expect("serialize");
         assert_eq!(v["id"], u.id.to_string());
@@ -491,6 +504,12 @@ mod tests {
         assert_eq!(v["display_name"], "A B");
         assert_eq!(v["role"], "member");
         assert_eq!(v["must_change_password"], false);
+        assert_eq!(v["is_bot"], false);
+        // C9: old payloads without the field still deserialize (default).
+        let mut old = v.clone();
+        old.as_object_mut().expect("object").remove("is_bot");
+        let back_old: UserJson = serde_json::from_value(old).expect("deserialize old");
+        assert!(!back_old.is_bot);
         let back: UserJson = serde_json::from_value(v).expect("deserialize");
         assert_eq!(back.id, u.id);
     }

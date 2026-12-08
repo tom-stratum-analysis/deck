@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use deck_server::{
-    app, config, db, digest, envfile, hub, init, metrics, retention, sessions, sso, validate,
+    app, bots, config, db, digest, envfile, hub, init, metrics, retention, sessions, sso, validate,
 };
 
 #[derive(Parser)]
@@ -169,12 +169,21 @@ async fn serve() -> ExitCode {
         Err(e) => eprintln!("retention: could not read the current policy at startup: {e}"),
     }
 
+    // C9: /remind reminder sweep — the FASTEST background job in the
+    // server (first run 10 s after boot, then every 30 s; the retention
+    // sweep is daily). A reminder must fire within roughly a minute of
+    // its due_at; the sweep posts due reminders AS THE USER and drops
+    // reminders whose author left the channel. See bots.rs.
+    let hub = Arc::new(hub::Hub::new());
+    bots::spawn(pool.clone(), Arc::clone(&hub));
+    println!("reminders: sweep every 30 s (first run 10 s after boot)");
+
     // Shared state: Postgres is the only durable store; hub/sessions/metrics
     // are in-memory (single node by design — multi-node later = stateless
     // WS nodes + pub/sub).
     let state = app::AppState {
         pool,
-        hub: Arc::new(hub::Hub::new()),
+        hub,
         sessions: Arc::new(sessions::Sessions::new()),
         metrics: Arc::new(metrics::Metrics::new()),
         files_dir: config.files_dir.clone(),

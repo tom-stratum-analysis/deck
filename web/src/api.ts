@@ -2,9 +2,13 @@ import type {
   AdminTeam,
   AdminUser,
   AuditPage,
+  BotCreated,
+  BotList,
+  BotRow,
   Channel,
   ChannelPin,
   ChannelPinList,
+  CommandResult,
   CompanySettings,
   DirectoryUser,
   FileAttachment,
@@ -524,6 +528,17 @@ export class Api {
     return this.request<SavedPage>(`/me/saved${qs ? `?${qs}` : ""}`);
   }
 
+  // ── C9: bots + /remind slash ────────────────────────────────────────────
+
+  /** C9: slash commands run in a channel (the composer routes '/' lines
+   * here). 400 carries the usage/unknown-command text in `error`. */
+  async runCommand(channelId: string, command: string): Promise<CommandResult> {
+    return this.request<CommandResult>(`/channels/${channelId}/commands`, {
+      method: "POST",
+      json: { command },
+    });
+  }
+
   // ── C6: admin console (admin-role-gated server-side) ───────────────────
 
   async adminUsers(q?: string): Promise<AdminUser[]> {
@@ -576,6 +591,24 @@ export class Api {
       json: body,
     });
     return v.team;
+  }
+
+  /** C9: list bots + token state (admin). NO token material in the body. */
+  async listBots(): Promise<BotRow[]> {
+    const v = await this.request<BotList>("/admin/bots");
+    return v.bots;
+  }
+
+  /** C9: create a bot (admin). The plaintext token comes back ONCE. */
+  async createBot(name: string): Promise<BotCreated> {
+    return this.request<BotCreated>("/admin/bots", { method: "POST", json: { name } });
+  }
+
+  /** C9: revoke a bot token (admin). Idempotent — re-revoking is a no-op. */
+  async revokeBot(botId: string): Promise<{ ok: true; revoked: boolean }> {
+    return this.request<{ ok: true; revoked: boolean }>(`/admin/bots/${botId}/revoke`, {
+      method: "POST",
+    });
   }
 
   async getCompanySettings(): Promise<CompanySettings> {

@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use sqlx::postgres::PgPoolOptions;
-use sqlx::{migrate::MigrateError, PgPool};
+use sqlx::{migrate::MigrateError, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 /// Default pool size: one Postgres, stateless app tier.
@@ -69,7 +69,36 @@ pub async fn create_user_with_core_membership(
     sso_subject: Option<&str>,
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    let user_id = create_user_with_core_membership_tx(
+        &mut tx,
+        email,
+        display_name,
+        password_hash,
+        role,
+        must_change_password,
+        sso_provider,
+        sso_subject,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(user_id)
+}
 
+/// The core of [`create_user_with_core_membership`] operating on the
+/// CALLER's transaction (no commit): C9 bot creation needs the user row,
+/// the core membership, the `is_bot` flag, and the webhook token row all in
+/// one atomic unit, so it begins its own tx and composes this in.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_user_with_core_membership_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    email: &str,
+    display_name: &str,
+    password_hash: &str,
+    role: &str,
+    must_change_password: bool,
+    sso_provider: &str,
+    sso_subject: Option<&str>,
+) -> Result<Uuid, sqlx::Error> {
     let user_id: Uuid = sqlx::query_scalar(
         "INSERT INTO users (email, display_name, password_hash, role, must_change_password,
                             sso_provider, sso_subject)
@@ -83,14 +112,13 @@ pub async fn create_user_with_core_membership(
     .bind(must_change_password)
     .bind(sso_provider)
     .bind(sso_subject)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
 
     sqlx::query("INSERT INTO core_membership (user_id) VALUES ($1)")
         .bind(user_id)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
 
-    tx.commit().await?;
     Ok(user_id)
 }

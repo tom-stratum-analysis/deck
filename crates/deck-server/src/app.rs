@@ -10,8 +10,9 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 use crate::{
-    admin, admin_audit, auth_api, export, files_api, hub::Hub, ldap, messages, metrics::Metrics,
-    notifications, oidc, pins, requests, scim, sessions::Sessions, sso, static_srv, ws,
+    admin, admin_audit, auth_api, bots, export, files_api, hub::Hub, ldap, messages,
+    metrics::Metrics, notifications, oidc, pins, requests, scim, sessions::Sessions, sso,
+    static_srv, ws,
 };
 
 /// Shared application state, passed to every handler via axum State.
@@ -222,6 +223,16 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
                 "/messages/{id}/reactions",
                 post(messages::toggle_reaction).delete(messages::remove_reaction),
             )
+            // C9: /remind-style slash commands. The composer POSTs raw
+            // '/remind ...' submissions here; human bearer + channel
+            // membership, and NO channel message is posted on success (the
+            // web shows an ephemeral confirmation — see bots.rs).
+            .route("/channels/{id}/commands", post(bots::run_command))
+            // C9: bot incoming webhook (post-as-bot). Authenticated by a
+            // deckbot_ token — a credential scheme SEPARATE from human
+            // bearer sessions (see bots.rs); no human session is involved
+            // and none is ever issued to a bot.
+            .route("/bot/messages", post(bots::bot_post_message))
             // C6: admin console — every handler re-checks role == 'admin'
             // (403 otherwise), so the router level is not the gate.
             .route(
@@ -244,6 +255,10 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             // admin gate as the rest of the console.
             .route("/admin/audit", get(admin_audit::list_audit))
             .route("/admin/audit/export", get(admin_audit::export_audit))
+            // C9: bot admin — create (returns the one-time token), list
+            // (no token material), revoke (idempotent; audit bot.revoked).
+            .route("/admin/bots", get(bots::list_bots).post(bots::create_bot))
+            .route("/admin/bots/{id}/revoke", post(bots::revoke_bot))
             .route("/ws", get(ws::ws_upgrade))
             .with_state(state),
         web_dist,

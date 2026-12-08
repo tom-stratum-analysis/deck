@@ -13,6 +13,7 @@ pub mod audit;
 pub mod auth;
 pub mod auth_api;
 pub mod bearer;
+pub mod bots;
 pub mod config;
 pub mod db;
 pub mod digest;

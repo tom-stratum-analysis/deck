@@ -24,6 +24,7 @@ use tower_http::services::{ServeDir, ServeFile};
 const API_PREFIXES: &[&str] = &[
     "/admin",
     "/auth",
+    "/bot",
     "/channels",
     "/files",
     "/me",

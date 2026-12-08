@@ -4065,3 +4065,577 @@ async fn c8b_export_pins_bookmarks() {
         "history is unchanged by pins/bookmarks"
     );
 }
+
+// ─────────────────────────────────────────────────────────────────────────────
+// C9: bot API — identity, incoming webhook, /remind
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// C9: the full bot API pass. An admin creates a bot identity (a `users`
+/// row flagged `is_bot` with a placeholder `.local` email and a one-time
+/// `deckbot_` webhook token); the webhook posts as the bot into a channel
+/// the bot is NOT a member of (the send-path membership bypass) and
+/// broadcasts a plain message envelope with no notification rows; `/remind`
+/// schedules without posting a channel message; the exported sweep posts the
+/// due reminder AS THE USER and drops the one whose author left the channel;
+/// revocation kills the token.
+#[tokio::test]
+async fn c9_bot_api_and_reminders() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let pool = sqlx::PgPool::connect(&pg)
+        .await
+        .expect("direct pool for row assertions");
+    let admin_email = format!("c9-{}@example.com", Uuid::new_v4());
+    let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // --- identities: bootstrap admin + a regular human -----------------------
+    let (admin_access, _, _) = register(&client, &base, &admin_email, "correct-horse-9")
+        .await
+        .expect("bootstrap admin registers");
+    // Single-word display name so the bot mention text below WOULD have
+    // matched the mention router had a bot post been routed through it.
+    let (human_access, _, human_user) = register_as(
+        &client,
+        &base,
+        &format!("c9-{}@example.com", Uuid::new_v4()),
+        "correct-horse-9",
+        "ItC9User",
+    )
+    .await
+    .expect("human registers");
+    let human_id = human_user["id"].as_str().unwrap().to_string();
+    let human_uuid = Uuid::parse_str(&human_id).expect("human id is a uuid");
+    // Registration auto-joins the seeded company-wide 'general'.
+    let general_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM channels WHERE team_id IS NULL AND name = 'general'")
+            .fetch_one(&pool)
+            .await
+            .expect("seeded general channel");
+
+    // --- bot creation (admin-gated) ------------------------------------------
+    let no = client
+        .post(format!("{base}/admin/bots"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "name": "sneaky" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no.status(), 403, "members cannot create bots");
+    let no = client
+        .get(format!("{base}/admin/bots"))
+        .bearer_auth(&human_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(no.status(), 403, "members cannot list bots");
+
+    let r = client
+        .post(format!("{base}/admin/bots"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "name": "ci-test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "bot created");
+    let created: serde_json::Value = r.json().await.unwrap();
+    let bot_token_id = created["bot"]["id"].as_str().unwrap().to_string();
+    let bot_user_id = created["bot"]["bot_user_id"].as_str().unwrap().to_string();
+    let bot_user_uuid = Uuid::parse_str(&bot_user_id).expect("bot user id is a uuid");
+    let token = created["token"].as_str().unwrap().to_string();
+    assert!(
+        token.starts_with("deckbot_") && token.len() == "deckbot_".len() + 64,
+        "one-time token: deckbot_ + 64 hex chars, got len {}",
+        token.len()
+    );
+
+    // The bot user row: is_bot, the reserved-TLD placeholder email (never a
+    // real mailbox), and a core membership row — all from that one admin call.
+    let (is_bot, email): (bool, String) =
+        sqlx::query_as("SELECT is_bot, email FROM users WHERE id = $1")
+            .bind(bot_user_uuid)
+            .fetch_one(&pool)
+            .await
+            .expect("bot user row");
+    assert!(is_bot, "bot user is flagged is_bot");
+    assert_eq!(
+        email, "bot-ci-test@bots.local",
+        "placeholder email derived from the bot name"
+    );
+    let core: i64 = sqlx::query_scalar("SELECT count(*) FROM core_membership WHERE user_id = $1")
+        .bind(bot_user_uuid)
+        .fetch_one(&pool)
+        .await
+        .expect("core membership count");
+    assert_eq!(core, 1, "bot user carries core membership");
+
+    // Same name twice -> same placeholder email -> 409, not a 500.
+    let dup = client
+        .post(format!("{base}/admin/bots"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "name": "ci-test" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup.status(), 409, "duplicate bot name conflicts");
+
+    // --- incoming webhook ------------------------------------------------------
+    let mut ws = ws_connect(&base, Some(&human_access))
+        .await
+        .expect("ws connects");
+    ws_send(
+        &mut ws,
+        &serde_json::json!({ "type": "join", "channel_id": general_id.to_string() }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ws_recv_json(&mut ws).await.unwrap()["type"], "join_ok");
+
+    // 'general' BY NAME: the bot has no channel_members row there, so a 201
+    // proves the send-path membership bypass for bots.
+    let r = client
+        .post(format!("{base}/bot/messages"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "channel": "general", "text": "build #42 passed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "webhook post accepted");
+    let post: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(post["channel_id"], general_id.to_string());
+    let bot_msg_id = post["message_id"].as_str().unwrap().to_string();
+
+    // The row is attributed to the bot user — no human session is involved.
+    let (sender, body): (Uuid, String) =
+        sqlx::query_as("SELECT user_id, body FROM messages WHERE id = $1")
+            .bind(&bot_msg_id)
+            .fetch_one(&pool)
+            .await
+            .expect("bot message row");
+    assert_eq!(sender, bot_user_uuid, "posted AS the bot user");
+    assert_eq!(body, "build #42 passed");
+
+    // WS: a plain 'message' envelope (no new WS kind for bot posts).
+    let env = ws_recv_typed(&mut ws, &["message"])
+        .await
+        .expect("bot post broadcast");
+    assert_eq!(env["channel_id"], general_id.to_string());
+    assert_eq!(env["body"]["id"], bot_msg_id);
+    assert_eq!(env["body"]["user_id"], bot_user_id);
+    assert_eq!(env["body"]["body"], "build #42 passed");
+
+    // A bot mention does NOT notify: a CI bot notifying every build would
+    // spam every member's inbox.
+    let r = client
+        .post(format!("{base}/bot/messages"))
+        .bearer_auth(&token)
+        .json(
+            &serde_json::json!({ "channel": general_id.to_string(), "text": "@ItC9User heads up" }),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "posting by channel id also works");
+    let env = ws_recv_typed(&mut ws, &["message"])
+        .await
+        .expect("second bot post");
+    assert_eq!(env["body"]["body"], "@ItC9User heads up");
+    let inbox: serde_json::Value = client
+        .get(format!("{base}/me/notifications"))
+        .bearer_auth(&human_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        inbox["unread_total"], 0,
+        "bot posts create no notification rows: {inbox}"
+    );
+
+    // Humans post exactly as before.
+    let r = client
+        .post(format!("{base}/channels/{general_id}/messages"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "body": "human says hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "human posting unaffected");
+    let env = ws_recv_typed(&mut ws, &["message"])
+        .await
+        .expect("human post envelope");
+    assert_eq!(env["body"]["body"], "human says hi");
+    assert_eq!(env["body"]["user_id"], human_id);
+
+    // Webhook failures: unknown channel 404, empty text 400, a human bearer
+    // token 401 (prefix check, fast path), an unknown deckbot_ token 401
+    // (hashed lookup miss).
+    let e = client
+        .post(format!("{base}/bot/messages"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({
+            "channel": format!("nope-{}", Uuid::new_v4().as_simple()),
+            "text": "hi"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 404, "unknown channel 404s");
+    let e = client
+        .post(format!("{base}/bot/messages"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "channel": "general", "text": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 400, "empty text 400s");
+    let e = client
+        .post(format!("{base}/bot/messages"))
+        .header("Authorization", format!("Bearer {human_access}"))
+        .json(&serde_json::json!({ "channel": "general", "text": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        e.status(),
+        401,
+        "a human bearer token is not a bot credential"
+    );
+    // Obviously-fake fixture token (never a realistic-looking one): passes
+    // the deckbot_ prefix check, fails the hashed lookup.
+    let fake = format!("deckbot_test{}", "f".repeat(62));
+    let e = client
+        .post(format!("{base}/bot/messages"))
+        .bearer_auth(&fake)
+        .json(&serde_json::json!({ "channel": "general", "text": "hi" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 401, "unknown bot token 401s");
+
+    // --- /remind ------------------------------------------------------------------
+    let r = client
+        .post(format!("{base}/channels/{general_id}/commands"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "command": "/remind 15m ship it" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "/remind accepted");
+    let rem: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(rem["ok"], true);
+    assert_eq!(rem["text"], "ship it");
+    let due: chrono::DateTime<chrono::Utc> = rem["due_at"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .expect("due_at is RFC 3339");
+    let delta = (due - chrono::Utc::now()).num_seconds();
+    assert!(
+        (895..=905).contains(&delta),
+        "due_at ~ now + 15m, got {delta}s"
+    );
+
+    // Scheduling posts NO channel message (the web shows an ephemeral line
+    // above the composer instead).
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages WHERE channel_id = $1 AND body = 'ship it'",
+    )
+    .bind(general_id)
+    .fetch_one(&pool)
+    .await
+    .expect("no message on schedule");
+    assert_eq!(n, 0, "no channel message when a reminder is set");
+    let rem_id: String = sqlx::query_scalar(
+        "SELECT id FROM reminders
+         WHERE channel_id = $1 AND user_id = $2 AND text = 'ship it'
+           AND posted_message_id IS NULL",
+    )
+    .bind(general_id)
+    .bind(human_uuid)
+    .fetch_one(&pool)
+    .await
+    .expect("reminder row exists, unposted");
+
+    // Command failures: unknown command, bad usage, plain text.
+    let e = client
+        .post(format!("{base}/channels/{general_id}/commands"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "command": "/deploy now" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 400, "unknown command 400s");
+    assert!(
+        e.text().await.unwrap().contains("unknown command 'deploy'"),
+        "the 400 names the offending command"
+    );
+    let e = client
+        .post(format!("{base}/channels/{general_id}/commands"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "command": "/remind 15m" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 400, "missing reminder text 400s");
+    assert!(
+        e.text().await.unwrap().contains("usage: /remind"),
+        "the 400 carries the usage line"
+    );
+    let e = client
+        .post(format!("{base}/channels/{general_id}/commands"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "command": "hello there" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 400, "plain text on the command route 400s");
+
+    // Non-members cannot run commands (403 — same convention as posting).
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "name": format!("c9-{}", Uuid::new_v4()) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "admin creates a second channel");
+    let other_ch = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let e = client
+        .post(format!("{base}/channels/{other_ch}/commands"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "command": "/remind 5m nope" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 403, "non-members cannot run commands");
+
+    // Drop-on-leave fixture: the human schedules in their own channel, then
+    // leaves it — the due reminder must be dropped, not posted.
+    let r = client
+        .post(format!("{base}/channels"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "name": format!("c9-{}", Uuid::new_v4()) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let drop_ch: Uuid = r.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .expect("channel id is a uuid");
+    let r = client
+        .post(format!("{base}/channels/{drop_ch}/commands"))
+        .bearer_auth(&human_access)
+        .json(&serde_json::json!({ "command": "/remind 5m drop check" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "remind in the creator's own channel");
+    let drop_rem_id: String = sqlx::query_scalar(
+        "SELECT id FROM reminders
+         WHERE channel_id = $1 AND user_id = $2 AND text = 'drop check'
+           AND posted_message_id IS NULL",
+    )
+    .bind(drop_ch)
+    .bind(human_uuid)
+    .fetch_one(&pool)
+    .await
+    .expect("drop-channel reminder row");
+    let l = client
+        .post(format!("{base}/channels/{drop_ch}/leave"))
+        .bearer_auth(&human_access)
+        .send()
+        .await
+        .unwrap();
+    assert!(l.status().is_success(), "human leaves the channel");
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_members WHERE channel_id = $1 AND user_id = $2",
+    )
+    .bind(drop_ch)
+    .bind(human_uuid)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(n, 0, "membership row gone");
+
+    // --- sweep -----------------------------------------------------------------------
+    // Make BOTH reminders due at once, then call the exported sweep directly.
+    // (The spawned server runs the same sweep itself — first tick 10 s after
+    // boot, then every 30 s — but its pool/hub are out of reach here; both
+    // are the identical code path with the identical end state.)
+    let updated: u64 = sqlx::query(
+        "UPDATE reminders SET due_at = now() - interval '1 second' WHERE id IN ($1, $2)",
+    )
+    .bind(&rem_id)
+    .bind(&drop_rem_id)
+    .execute(&pool)
+    .await
+    .expect("backdate both reminders")
+    .rows_affected();
+    assert_eq!(updated, 2, "both reminders backdated");
+
+    let hub = deck_server::hub::Hub::new();
+    let posted = deck_server::bots::reminder_sweep(&pool, &hub).await;
+    assert!(
+        posted <= 1,
+        "only the member reminder is postable, sweep reported {posted}"
+    );
+    // Wait for the terminal states: the general reminder stamped with a
+    // message, the left-channel reminder deleted. (If one of the server's own
+    // sweep ticks landed between the backdate and this call, it took both
+    // rows — poll briefly so the test never races its own subject.)
+    for _ in 0..50 {
+        let stamped: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM reminders
+             WHERE id = $1 AND posted_message_id IS NOT NULL",
+        )
+        .bind(&rem_id)
+        .fetch_one(&pool)
+        .await
+        .expect("stamp check");
+        let open: i64 = sqlx::query_scalar("SELECT count(*) FROM reminders WHERE id = $1")
+            .bind(&drop_rem_id)
+            .fetch_one(&pool)
+            .await
+            .expect("drop check");
+        if stamped == 1 && open == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (msg_user, msg_channel, posted_msg, body2): (Uuid, Uuid, String, String) = sqlx::query_as(
+        "SELECT r.user_id, r.channel_id, r.posted_message_id, m.body
+             FROM reminders r JOIN messages m ON m.id = r.posted_message_id
+             WHERE r.id = $1",
+    )
+    .bind(&rem_id)
+    .fetch_one(&pool)
+    .await
+    .expect("the reminder was posted with a message row");
+    assert_eq!(msg_user, human_uuid, "the reminder posts AS THE USER");
+    assert_eq!(msg_channel, general_id, "into the channel it was set in");
+    assert_eq!(body2, "ship it");
+    if posted == 1 {
+        // The direct sweep did the work: it posted exactly the one postable
+        // reminder and deleted the other in the same transaction.
+    } else {
+        // posted == 0: the server's own tick won the millisecond race — the
+        // join above still proves a sweep pass posted it (same code path).
+    }
+    assert!(
+        !posted_msg.is_empty(),
+        "the reminder row is stamped with the message id"
+    );
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM reminders WHERE id = $1")
+        .bind(&drop_rem_id)
+        .fetch_one(&pool)
+        .await
+        .expect("drop check after sweep");
+    assert_eq!(open, 0, "left-channel reminder dropped, not posted");
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE body = 'drop check'")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(n, 0, "no message posted into a channel the user left");
+
+    // --- admin list + revoke --------------------------------------------------------------
+    let r = client
+        .get(format!("{base}/admin/bots"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let list: serde_json::Value = r.json().await.unwrap();
+    let bots = list["bots"].as_array().expect("bot list");
+    let mine = bots
+        .iter()
+        .find(|b| b["id"] == bot_token_id)
+        .expect("the created bot is listed");
+    assert_eq!(mine["name"], "ci-test");
+    assert_eq!(mine["bot_user"]["id"], bot_user_id);
+    assert!(mine["bot_user"]["display_name"].is_string());
+    assert!(mine["created_at"].is_string());
+    assert!(mine["revoked_at"].is_null(), "active token: no revoked_at");
+    // NO token material (plaintext or hash) ever leaves the list endpoint.
+    for b in bots {
+        assert!(
+            b.get("token").is_none() && b.get("token_hash").is_none(),
+            "token material in the list: {b}"
+        );
+    }
+
+    let r = client
+        .post(format!("{base}/admin/bots/{bot_token_id}/revoke"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "revoke ok");
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["revoked"],
+        true,
+        "first revoke is the real transition"
+    );
+    // Idempotent: re-revoking is a 200 no-op (a UI retry is safe) and does
+    // not write a second audit row.
+    let r = client
+        .post(format!("{base}/admin/bots/{bot_token_id}/revoke"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "re-revoke is a 200 no-op");
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["revoked"],
+        false,
+        "no second transition"
+    );
+    // Unknown id -> 404.
+    let e = client
+        .post(format!("{base}/admin/bots/{}/revoke", Uuid::new_v4()))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 404, "unknown bot id 404s");
+
+    // Revoked: the token is dead, and the list shows revoked_at.
+    let e = client
+        .post(format!("{base}/bot/messages"))
+        .bearer_auth(&token)
+        .json(&serde_json::json!({ "channel": "general", "text": "ghost" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(e.status(), 401, "revoked token is rejected");
+    let list: serde_json::Value = client
+        .get(format!("{base}/admin/bots"))
+        .bearer_auth(&admin_access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mine = list["bots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["id"] == bot_token_id)
+        .unwrap();
+    assert!(mine["revoked_at"].is_string(), "revoked_at set: {mine}");
+}

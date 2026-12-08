@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
-import type { AdminTeam, AdminUser, AuditEvent, CompanySettings } from "../types";
+import type { AdminTeam, AdminUser, AuditEvent, BotRow, CompanySettings } from "../types";
 import { CopyIcon, ShieldIcon } from "./icons";
 
-type Tab = "users" | "teams" | "settings" | "audit";
+type Tab = "users" | "teams" | "bots" | "settings" | "audit";
 
 /** Shared small badge. */
 function Badge({ tone, children }: { tone: "brand" | "neutral" | "danger"; children: string }) {
@@ -245,6 +245,12 @@ function UsersTab() {
                   >
                     <td className={td}>
                       <span className="font-medium text-ink-100">{u.display_name}</span>
+                      {u.is_bot && (
+                        // C9: bot identities show up in the admin user list too.
+                        <span className="ml-1.5">
+                          <Badge tone="neutral">bot</Badge>
+                        </span>
+                      )}
                       {self && (
                         <span className="ml-1.5 text-[10px] text-ink-700">(you)</span>
                       )}
@@ -872,6 +878,215 @@ function AuditTab() {
   );
 }
 
+// ── Bots tab (C9) ─────────────────────────────────────────────────────────
+
+/**
+ * C9: bot identities + webhook tokens. The plaintext `deckbot_…` token is
+ * returned by the server ONCE at create (only its SHA-256 is stored), so
+ * the one-time copy box below is the last place it will ever appear.
+ */
+function BotsTab() {
+  const { api } = useAuth();
+  const [bots, setBots] = useState<BotRow[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  /** Bumped after mutations to re-run the fetch. */
+  const [nonce, setNonce] = useState(0);
+
+  // New-bot form + the one-time token reveal.
+  const [name, setName] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [newToken, setNewToken] = useState<{ name: string; token: string } | null>(null);
+  const [copied, setCopied] = useState(false);
+  const [revoking, setRevoking] = useState<string | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setError(null);
+    api
+      .listBots()
+      .then((b) => {
+        if (!cancelled) setBots(b);
+      })
+      .catch((e) => {
+        if (!cancelled) setError(e instanceof ApiError ? e.message : "Could not load bots.");
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api, nonce]);
+
+  const create = async (e: FormEvent) => {
+    e.preventDefault();
+    const n = name.trim();
+    if (!n) return;
+    setCreating(true);
+    setCreateError(null);
+    try {
+      const res = await api.createBot(n);
+      setNewToken({ name: n, token: res.token });
+      setName("");
+      setNonce((x) => x + 1);
+    } catch (err) {
+      setCreateError(err instanceof ApiError ? err.message : "Create failed.");
+    } finally {
+      setCreating(false);
+    }
+  };
+
+  const revoke = async (row: BotRow) => {
+    // Deliberate action: the token dies immediately (confirm keeps it that way).
+    if (!window.confirm(`Revoke the token for "${row.name}"? It stops working immediately.`)) return;
+    setRevoking(row.id);
+    setError(null);
+    try {
+      await api.revokeBot(row.id);
+      setNonce((x) => x + 1);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Revoke failed.");
+    } finally {
+      setRevoking(null);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-5">
+      {/* New bot */}
+      <form
+        onSubmit={(e) => void create(e)}
+        className="rounded-xl border border-shell-600/40 bg-shell-850 p-4"
+      >
+        <h3 className="mb-3 text-xs font-semibold tracking-wider text-ink-500 uppercase">
+          New bot
+        </h3>
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            value={name}
+            onChange={(e) => setName(e.target.value)}
+            placeholder="ci-bot"
+            required
+            maxLength={100}
+            className={`${input} max-w-[220px]`}
+          />
+          <button type="submit" disabled={creating || !name.trim()} className={primaryBtn}>
+            {creating ? "Creating…" : "Create bot"}
+          </button>
+        </div>
+        <ErrorNote msg={createError} />
+        {newToken && (
+          <div className="mt-3 rounded-lg border border-brand-500/30 bg-brand-900/30 p-3">
+            <p className="text-xs text-warn-300">
+              <span className="font-semibold text-ink-100">{newToken.name}</span> is created.
+              Copy its webhook token now — it is shown only once:
+            </p>
+            <div className="mt-2 flex items-center gap-2">
+              <code className="rounded-md bg-shell-950 px-3 py-1.5 font-mono text-sm tracking-wider text-brand-300 select-all">
+                {newToken.token}
+              </code>
+              <button
+                type="button"
+                onClick={() => {
+                  void navigator.clipboard
+                    .writeText(newToken.token)
+                    .then(() => {
+                      setCopied(true);
+                      window.setTimeout(() => setCopied(false), 1500);
+                    })
+                    .catch(() => setCopied(false));
+                }}
+                className={`${ghostBtn} flex items-center gap-1`}
+              >
+                <CopyIcon className="h-3.5 w-3.5" />
+                {copied ? "Copied" : "Copy"}
+              </button>
+            </div>
+            <p className="mt-2 text-[11px] break-all text-ink-500">
+              Post as this bot: <code className="font-mono">POST /bot/messages</code> with{" "}
+              <code className="font-mono">Authorization: Bearer &lt;token&gt;</code> and a
+              <code className="font-mono"> {"{ channel, text }"}</code> body.
+            </p>
+          </div>
+        )}
+      </form>
+
+      {/* Bot list */}
+      <div>
+        <ErrorNote msg={error} />
+        <div className="overflow-x-auto rounded-xl border border-shell-600/40">
+          <table className="w-full border-collapse">
+            <thead className="bg-shell-850">
+              <tr>
+                <th className={th}>Name</th>
+                <th className={th}>Bot user</th>
+                <th className={th}>Created</th>
+                <th className={th}>Status</th>
+                <th className={`${th} text-right`}>Actions</th>
+              </tr>
+            </thead>
+            <tbody>
+              {loading && (
+                <tr>
+                  <td colSpan={5} className="px-3 py-6 text-center text-xs text-ink-700">
+                    Loading…
+                  </td>
+                </tr>
+              )}
+              {!loading && bots.length === 0 && (
+                <tr>
+                  <td colSpan={5} className="px-3 py-6 text-center text-xs text-ink-700">
+                    No bots yet — create one above.
+                  </td>
+                </tr>
+              )}
+              {bots.map((b, i) => (
+                <tr
+                  key={b.id}
+                  className={`border-t border-shell-600/20 transition-colors hover:bg-shell-750/60 ${
+                    i % 2 === 1 ? "bg-shell-850/50" : ""
+                  }`}
+                >
+                  <td className={td}>
+                    <span className="font-medium text-ink-100">{b.name}</span>
+                  </td>
+                  <td className={`${td} text-ink-500`}>{b.bot_user.display_name}</td>
+                  <td className={`${td} text-ink-500`}>{fmtWhen(b.created_at)}</td>
+                  <td className={td}>
+                    <Badge tone={b.revoked_at === null ? "brand" : "neutral"}>
+                      {b.revoked_at === null ? "active" : "revoked"}
+                    </Badge>
+                    {b.revoked_at !== null && (
+                      <span className="ml-1.5 text-[10px] text-ink-700">
+                        {fmtWhen(b.revoked_at)}
+                      </span>
+                    )}
+                  </td>
+                  <td className={`${td} text-right whitespace-nowrap`}>
+                    {b.revoked_at === null && (
+                      <button
+                        type="button"
+                        disabled={revoking === b.id}
+                        onClick={() => void revoke(b)}
+                        className="rounded-md px-2 py-1 text-[11px] text-danger-300 transition-colors hover:bg-danger-400/10 disabled:cursor-default disabled:opacity-40"
+                      >
+                        {revoking === b.id ? "Revoking…" : "Revoke"}
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 // ── Console ───────────────────────────────────────────────────────────────
 
 /**
@@ -903,6 +1118,7 @@ export function AdminConsole() {
         <nav className="ml-6 flex items-center gap-1">
           {tabBtn("users", "Users")}
           {tabBtn("teams", "Teams")}
+          {tabBtn("bots", "Bots")}
           {tabBtn("audit", "Audit")}
           {tabBtn("settings", "Settings")}
         </nav>
@@ -910,6 +1126,7 @@ export function AdminConsole() {
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "users" && <UsersTab />}
         {tab === "teams" && <TeamsTab />}
+        {tab === "bots" && <BotsTab />}
         {tab === "audit" && <AuditTab />}
         {tab === "settings" && <SettingsTab />}
       </div>

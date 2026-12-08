@@ -81,6 +81,15 @@ impl AuditAction {
     pub const MESSAGE_UNPINNED: Self = Self("message.unpinned");
     /// C8b: a channel member exported the channel's full history.
     pub const CHANNEL_EXPORTED: Self = Self("channel.exported");
+    /// C9: an admin created a bot identity + its first webhook token.
+    pub const BOT_CREATED: Self = Self("bot.created");
+    /// C9: an admin revoked a bot webhook token.
+    ///
+    /// AUDIT POLICY (stated): individual bot message posts and reminder
+    /// sweeps are deliberately NOT audited — a CI bot posting on every
+    /// build would flood the append-only log, and the message history /
+    /// the posted reminder message is the durable record (see bots.rs).
+    pub const BOT_REVOKED: Self = Self("bot.revoked");
 
     pub const fn as_str(self) -> &'static str {
         self.0
@@ -112,6 +121,8 @@ pub const ALL_ACTIONS: &[AuditAction] = &[
     AuditAction::MESSAGE_PINNED,
     AuditAction::MESSAGE_UNPINNED,
     AuditAction::CHANNEL_EXPORTED,
+    AuditAction::BOT_CREATED,
+    AuditAction::BOT_REVOKED,
 ];
 
 /// One audit event (the row shape of `audit_events`).

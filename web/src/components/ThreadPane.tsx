@@ -26,6 +26,8 @@ export function ThreadPane({
   onClose,
   onSendReply,
   onToggleReaction,
+  // C9: bot identities (BOT badge on root/reply rows).
+  botIds,
 }: {
   channel: Channel;
   /** The thread root (already in the parent's message list). */
@@ -41,11 +43,14 @@ export function ThreadPane({
   /** C5: body plus the ids of finished attachments to attach to the reply. */
   onSendReply: (body: string, fileIds: string[]) => void;
   onToggleReaction: (m: Message, emoji: string) => void;
+  /** C9: user ids flagged is_bot in the directory. */
+  botIds?: ReadonlySet<string>;
 }) {
   const { api, user } = useAuth();
   const rootName = names.get(root.user_id) ?? "Unknown";
   // C5: the thread's own pending attachments (its composer feeds them).
   const attachments = useAttachments();
+  const isBot = (id: string) => botIds?.has(id) ?? false;
 
   return (
     <aside className="flex w-[420px] shrink-0 flex-col border-l border-shell-600/30 bg-shell-850">
@@ -83,6 +88,7 @@ export function ThreadPane({
             /* re-opening the same thread is a no-op */
           }}
           onToggleReaction={onToggleReaction}
+          isBot={isBot(root.user_id)}
         />
       </div>
 
@@ -113,6 +119,7 @@ export function ThreadPane({
                   /* replies have no thread of their own (flat, one level) */
                 }}
                 onToggleReaction={onToggleReaction}
+                isBot={isBot(m.user_id)}
               />
             )}
             initialTopMostItemIndex={Math.max(0, replies.length - 1)}

@@ -8,11 +8,16 @@ export interface User {
   role: "member" | "admin";
   /** C6: a forced password change is pending (admin invites). */
   must_change_password: boolean;
+  /** C9: true for bot identities (bots never have their own session, so
+   * this is only ever seen on directory rows — the server defaults it). */
+  is_bot?: boolean;
 }
 
 export interface DirectoryUser {
   id: string;
   display_name: string;
+  /** C9: true = bot identity (web renders the BOT badge + slate avatar). */
+  is_bot?: boolean;
 }
 
 export interface Channel {
@@ -180,6 +185,8 @@ export interface AdminUser {
   last_login_at: string | null;
   created_at: string;
   member_count: number;
+  /** C9: bot identities appear in the admin user list (badged). */
+  is_bot?: boolean;
 }
 
 export interface AdminTeam {
@@ -343,4 +350,41 @@ export interface SavedPage {
   items: SavedItem[];
   /** Opaque cursor for the next (older) page. null = no more. */
   next_before: string | null;
+}
+
+// ── C9: bots (identity + incoming webhook) + /remind slash ───────────────
+// Bots are ordinary users flagged is_bot; they can never log in and act
+// only through their one-time webhook token (see deck-server bots.rs).
+// NO new WS frames: bot posts are normal channel 'message' envelopes.
+
+/** C9: one row of GET /admin/bots. Carries NO token material. */
+export interface BotRow {
+  /** The token row's id (ULID) — what revoke takes. */
+  id: string;
+  name: string;
+  bot_user: { id: string; display_name: string };
+  /** RFC3339. */
+  created_at: string;
+  /** RFC3339; null = the token is live. */
+  revoked_at: string | null;
+}
+
+export interface BotList {
+  bots: BotRow[];
+}
+
+/** C9: POST /admin/bots — the plaintext token is returned ONCE. */
+export interface BotCreated {
+  bot: { id: string; name: string; bot_user_id: string };
+  /** `deckbot_…` — copy it now; it is never shown again. */
+  token: string;
+}
+
+/** C9: POST /channels/:id/commands (the /remind handler's success body). */
+export interface CommandResult {
+  ok: true;
+  /** RFC3339 — when the reminder fires. */
+  due_at: string;
+  /** The reminder text as stored. */
+  text: string;
 }
