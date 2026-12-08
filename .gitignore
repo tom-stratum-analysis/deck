@@ -1,0 +1,12 @@
+# Local configuration and state (written by `deck init`)
+/deck.env
+/.deck/
+
+# Build artifacts
+/target/
+
+# Logs
+*.log
+
+# Generic env files
+.env

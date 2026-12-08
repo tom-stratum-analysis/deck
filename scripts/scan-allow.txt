@@ -1,0 +1,26 @@
+# Allowlist for scripts/scan.sh — one "<file-prefix> <pattern-name>" line per
+# exemption. A file whose repo-relative path starts with <file-prefix> is
+# skipped for the named pattern. Pattern names: secret, network, localpath,
+# email, personal.
+
+# The copyright line in LICENSE.md is license-mandated (CC BY-NC-SA attribution).
+LICENSE.md personal
+
+# Committed example config: placeholders only, no real secrets or identities.
+deck.env.example email
+
+# Email validator test fixtures: example.com and generic domain strings only,
+# no real addresses.
+crates/deck-server/src/validate.rs email
+
+# The scanner and its allowlist contain the literal patterns.
+scripts/scan.sh secret
+scripts/scan.sh network
+scripts/scan.sh localpath
+scripts/scan.sh email
+scripts/scan.sh personal
+scripts/scan-allow.txt secret
+scripts/scan-allow.txt network
+scripts/scan-allow.txt localpath
+scripts/scan-allow.txt email
+scripts/scan-allow.txt personal

@@ -15,7 +15,32 @@ Deck is an experimental internal chat and collaboration system designed for one 
 
 ## Status
 
-Early. Research and architecture phase. No production-ready binary yet.
+C0 scaffold complete: repo layout, `deck init` first-run setup wizard, minimal `deck serve` binary with a `/healthz` endpoint, and CI + pre-commit scanning. Features land in later chunks (C1 and up).
+
+## Quick start
+
+1. Clone the repository.
+2. Run the first-run setup wizard (interactive; writes the gitignored `deck.env` and generates a session secret):
+
+   ```
+   cargo run -- init
+   ```
+
+3. Start the server, either natively:
+
+   ```
+   cargo run -- serve
+   ```
+
+   or with Docker:
+
+   ```
+   docker compose --env-file deck.env up -d --build
+   ```
+
+4. Check it is up: open `http://127.0.0.1:8080/healthz` (or your configured host and port) — you should get a JSON response like `{"ok":true,"service":"deck","version":"0.1.0"}`.
+
+`deck.env` is created locally and never committed; `deck.env.example` shows the placeholder values it contains (replace `CHANGE_ME` values with your own).
 
 ## Rule for demonstration projects
 

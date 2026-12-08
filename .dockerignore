@@ -1,0 +1,8 @@
+# Keep the build context minimal and free of local/secret files.
+.git
+.gitignore
+deck.env
+.env
+.deck/
+target/
+*.log

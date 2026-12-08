@@ -1,0 +1,40 @@
+# Deck — app + Postgres.
+#
+# Secrets are read from deck.env (created by `deck init`, gitignored):
+#   docker compose --env-file deck.env up -d --build
+#
+# Only non-secret variables have defaults; secret values are never committed.
+
+name: deck
+
+services:
+  deck:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      # Inside the container the server must listen on all interfaces;
+      # host-level binding is controlled by the ports mapping below.
+      DECK_HOST: 0.0.0.0
+    env_file:
+      - deck.env
+    ports:
+      - "${DECK_BIND:-127.0.0.1}:${DECK_PORT:-8080}:8080"
+
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: deck
+      POSTGRES_PASSWORD: ${DECK_POSTGRES_PASSWORD:?set DECK_POSTGRES_PASSWORD in deck.env}
+      POSTGRES_DB: deck
+    volumes:
+      - deck_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U deck -d deck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  deck_pgdata:

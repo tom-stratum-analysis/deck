@@ -1,0 +1,15 @@
+# Gitleaks config: extend the default rules, allowlist the committed
+# placeholder example (contains CHANGE_ME placeholders only — never real
+# values).
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Committed example/config files with CHANGE_ME placeholders only"
+paths = [
+    '''deck\\.env\\.example''',
+    '''compose\\.yaml''',
+    '''Dockerfile''',
+    '''\\.gitleaks\\.toml''',
+    '''\\.github/workflows/ci\\.yml''',
+]
