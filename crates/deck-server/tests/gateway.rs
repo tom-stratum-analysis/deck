@@ -597,3 +597,47 @@ async fn auth_refresh_flows() {
     assert!(text.contains("deck_resume_gaps_total"));
     assert!(text.contains("deck_connections_active"));
 }
+
+/// User directory: GET /users lists the registered user when authenticated
+/// (the web shell resolves message authors against it) and 401s otherwise.
+#[tokio::test]
+async fn users_directory() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let email = format!("dir-{}@example.com", Uuid::new_v4());
+    let (access, _, user) = register(&client, &base, &email, "correct-horse-9")
+        .await
+        .expect("register succeeds");
+    let my_id = user["id"].as_str().unwrap().to_string();
+
+    let unauth = client.get(format!("{base}/users")).send().await.unwrap();
+    assert_eq!(unauth.status(), 401, "directory requires auth");
+
+    let v: serde_json::Value = client
+        .get(format!("{base}/users"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let users = v["users"].as_array().unwrap();
+    let mine = users
+        .iter()
+        .find(|u| u["id"].as_str() == Some(my_id.as_str()))
+        .expect("directory contains the requesting user");
+    assert_eq!(
+        mine["display_name"], "It User",
+        "directory carries display names"
+    );
+}

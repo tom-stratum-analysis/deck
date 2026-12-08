@@ -7,8 +7,9 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::Serialize;
 use sqlx::PgPool;
+use std::path::PathBuf;
 
-use crate::{auth_api, hub::Hub, messages, metrics::Metrics, sessions::Sessions, ws};
+use crate::{auth_api, hub::Hub, messages, metrics::Metrics, sessions::Sessions, static_srv, ws};
 
 /// Shared application state, passed to every handler via axum State.
 ///
@@ -97,25 +98,34 @@ async fn metrics(
 }
 
 /// Application router: health, metrics, auth, channels/messages, WS.
-pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/healthz", get(healthz))
-        .route("/metrics", get(metrics))
-        .route("/auth/register", post(auth_api::register))
-        .route("/auth/login", post(auth_api::login))
-        .route("/auth/refresh", post(auth_api::refresh))
-        .route("/auth/logout", post(auth_api::logout))
-        .route("/me", get(auth_api::me))
-        .route(
-            "/channels",
-            get(messages::list_channels).post(messages::create_channel),
-        )
-        .route(
-            "/channels/:id/messages",
-            get(messages::get_messages).post(messages::post_message),
-        )
-        .route("/ws", get(ws::ws_upgrade))
-        .with_state(state)
+///
+/// When `web_dist` is `Some(dir)`, unknown non-API GET routes fall back to
+/// the built web UI (SPA); otherwise unknown routes 404 (API-only mode).
+/// The static fallback is attached last so every API/WS/healthz/metrics
+/// route above it wins.
+pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
+    static_srv::with_static_fallback(
+        Router::new()
+            .route("/healthz", get(healthz))
+            .route("/metrics", get(metrics))
+            .route("/auth/register", post(auth_api::register))
+            .route("/auth/login", post(auth_api::login))
+            .route("/auth/refresh", post(auth_api::refresh))
+            .route("/auth/logout", post(auth_api::logout))
+            .route("/me", get(auth_api::me))
+            .route("/users", get(auth_api::list_users))
+            .route(
+                "/channels",
+                get(messages::list_channels).post(messages::create_channel),
+            )
+            .route(
+                "/channels/{id}/messages",
+                get(messages::get_messages).post(messages::post_message),
+            )
+            .route("/ws", get(ws::ws_upgrade))
+            .with_state(state),
+        web_dist,
+    )
 }
 
 #[cfg(test)]

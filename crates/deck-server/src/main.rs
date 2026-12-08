@@ -15,6 +15,7 @@ mod init;
 mod messages;
 mod metrics;
 mod sessions;
+mod static_srv;
 mod validate;
 mod ws;
 
@@ -118,7 +119,17 @@ async fn serve() -> ExitCode {
                 "deck {v} listening on http://{addr}/",
                 v = env!("CARGO_PKG_VERSION")
             );
-            match axum::serve(listener, app::router(state)).await {
+            match config.web_dist {
+                Some(ref dir) => println!(
+                    "serving web UI from {} (SPA fallback active)",
+                    dir.display()
+                ),
+                None => println!(
+                    "web/dist not found — API-only mode (build it with `npm run build` in web/)"
+                ),
+            }
+            let router = app::router(state, config.web_dist);
+            match axum::serve(listener, router).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("error: server failed: {e}");

@@ -9,6 +9,9 @@ use crate::validate;
 pub struct Config {
     pub host: IpAddr,
     pub port: u16,
+    /// Built web UI to serve as the SPA fallback, if it exists on disk.
+    /// `None` = API-only mode (JSON 404s for unknown routes).
+    pub web_dist: Option<std::path::PathBuf>,
 }
 
 /// Path of the local env file (DECK_ENV_FILE, default `./deck.env`).
@@ -16,6 +19,18 @@ pub fn env_path() -> std::path::PathBuf {
     std::env::var("DECK_ENV_FILE")
         .unwrap_or_else(|_| "./deck.env".to_string())
         .into()
+}
+
+/// Directory holding the built web UI (DECK_WEB_DIST, default `web/dist`).
+///
+/// Relative paths resolve against the process working directory — the usual
+/// layout is a checkout with `web/` at the repo root. A missing directory is
+/// NOT an error: the server simply runs in API-only mode (logged at
+/// startup).
+pub fn web_dist_path() -> Option<std::path::PathBuf> {
+    let raw = std::env::var("DECK_WEB_DIST").unwrap_or_else(|_| "web/dist".to_string());
+    let path = std::path::PathBuf::from(raw);
+    path.is_dir().then_some(path)
 }
 
 /// Read DECK_HOST (default 127.0.0.1) and DECK_PORT (default 8080),
@@ -27,7 +42,11 @@ pub fn load() -> Result<Config, String> {
         .parse::<IpAddr>()
         .map_err(|_| format!("DECK_HOST must be an IP address, got {host:?}"))?;
     let port = validate::port(&port)?;
-    Ok(Config { host, port })
+    Ok(Config {
+        host,
+        port,
+        web_dist: web_dist_path(),
+    })
 }
 
 #[cfg(test)]

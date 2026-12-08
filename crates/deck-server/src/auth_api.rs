@@ -246,6 +246,28 @@ pub async fn me(
     Ok(Json(fetch_user(&state.pool, user_id).await?))
 }
 
+/// GET /users (Bearer access token) -> the company directory.
+///
+/// Single-company scope: every user can see every other user (names only —
+/// the web shell needs a directory to render message authors; C6 may add
+/// profiles here).
+pub async fn list_users(
+    State(state): State<AppState>,
+    Bearer(token): Bearer,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    user_from_token(&state, &token)?;
+    let rows: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT id, display_name FROM users ORDER BY display_name COLLATE \"C\", id",
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let users = rows
+        .into_iter()
+        .map(|(id, display_name)| serde_json::json!({ "id": id, "display_name": display_name }))
+        .collect::<Vec<_>>();
+    Ok(Json(serde_json::json!({ "users": users })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

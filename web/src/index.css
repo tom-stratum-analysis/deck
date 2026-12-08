@@ -1,0 +1,68 @@
+@import "tailwindcss";
+
+/*
+ * Deck design tokens (C3).
+ *
+ * Dark-first: the plan calls for two curated themes (dark default + light).
+ * A light theme can later override the same variables — components only
+ * reference these tokens, never raw hex. One confident accent (teal),
+ * layered slate surfaces, muted gray text, 1px low-alpha borders.
+ */
+@theme {
+  --color-shell-950: #070b14;
+  --color-shell-900: #0b1120;
+  --color-shell-850: #0e1526;
+  --color-shell-800: #111a2e;
+  --color-shell-750: #17223c;
+  --color-shell-700: #1d2c4d;
+  --color-shell-600: #2b3d63;
+
+  --color-ink-100: #e7ecf5;
+  --color-ink-300: #b9c4da;
+  --color-ink-500: #8494b3;
+  --color-ink-700: #55648a;
+
+  --color-brand-300: #5eead4;
+  --color-brand-400: #2dd4bf;
+  --color-brand-500: #14b8a6;
+  --color-brand-900: #0a3f39;
+
+  --color-warn-300: #fcd34d;
+  --color-warn-400: #fbbf24;
+  --color-danger-300: #fca5a5;
+  --color-danger-400: #f87171;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  background-color: var(--color-shell-950);
+  color: var(--color-ink-100);
+  font-family: ui-sans-serif, system-ui, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Thin dark scrollbars. */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-shell-600) transparent;
+}
+*::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+*::-webkit-scrollbar-thumb {
+  background: var(--color-shell-600);
+  border-radius: 4px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::selection {
+  background: color-mix(in srgb, var(--color-brand-500) 40%, transparent);
+}

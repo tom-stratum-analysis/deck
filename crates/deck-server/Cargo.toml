@@ -23,12 +23,16 @@ sha2 = "0.10"
 sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls", "chrono", "uuid"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 totp-rs = { version = "6.0", features = ["gen_secret"] }
+tower = "0.5"
+tower-http = { version = "0.7", features = ["fs"] }
 ulid = "1"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [dev-dependencies]
 ctor = "0.4"
+http-body-util = "0.1"
 reqwest = { version = "0.12", features = ["json"] }
+tower = { version = "0.5", features = ["util"] }
 # Client for the WS integration tests (the server side uses axum's `ws`
 # feature, which wraps tungstenite internally).
 tokio-tungstenite = "0.30"

@@ -189,11 +189,24 @@ pub struct ListParams {
     since: Option<i64>,
     #[serde(default)]
     limit: Option<i64>,
+    /// Latest-page cursor (C3 UI): when set, return the newest `limit`
+    /// messages with seq < before — used for the initial load and for
+    /// "load older" (before = the page's oldest seq). The page is still
+    /// returned oldest-first (the query selects DESC, then reverses).
+    #[serde(default)]
+    before: Option<i64>,
 }
 
-/// GET /channels/:id/messages?since=seq&limit=100 — seq ASC for resume.
-/// `next_before` = the page's max seq when the page is full (continue with
-/// since=next_before), else null.
+/// GET /channels/:id/messages — two cursor modes:
+/// - resume mode (default): `?since=seq` returns seq > since, oldest-first
+///   (ascending) — used by WS gap recovery and catch-up.
+/// - latest-page mode: `?before=seq` returns the newest up-to-`limit`
+///   messages with seq < before, still oldest-first — used for the initial
+///   UI load and "load older" (before = current oldest seq).
+///
+/// `next_before` = the continuation cursor when the page is full: in
+/// resume mode the page's max seq (continue with since=next_before), in
+/// latest-page mode the page's min seq (continue with before=next_before).
 pub async fn get_messages(
     State(state): State<AppState>,
     Bearer(token): Bearer,
@@ -204,22 +217,50 @@ pub async fn get_messages(
     ensure_member(&state.pool, channel_id, user_id).await?;
     let since = params.since.unwrap_or(0).max(0);
     let limit = params.limit.unwrap_or(100).clamp(1, 100);
+    let before = params.before.filter(|b| *b > 0);
 
-    let rows: Vec<MessageRow> = sqlx::query_as(
-        "SELECT id, channel_id, seq, thread_root_id, user_id, body, created_at
-         FROM messages
-         WHERE channel_id = $1 AND seq > $2
-         ORDER BY seq ASC
-         LIMIT $3",
-    )
-    .bind(channel_id)
-    .bind(since)
-    .bind(limit)
-    .fetch_all(&state.pool)
-    .await?;
-    let messages: Vec<MessageJson> = rows.into_iter().map(row_to_json).collect();
+    let rows: Vec<MessageRow> = match before {
+        Some(before) => {
+            sqlx::query_as(
+                "SELECT id, channel_id, seq, thread_root_id, user_id, body, created_at
+             FROM messages
+             WHERE channel_id = $1 AND seq > $2 AND seq < $3
+             ORDER BY seq DESC
+             LIMIT $4",
+            )
+            .bind(channel_id)
+            .bind(since)
+            .bind(before)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT id, channel_id, seq, thread_root_id, user_id, body, created_at
+             FROM messages
+             WHERE channel_id = $1 AND seq > $2
+             ORDER BY seq ASC
+             LIMIT $3",
+            )
+            .bind(channel_id)
+            .bind(since)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?
+        }
+    };
+    let mut messages: Vec<MessageJson> = rows.into_iter().map(row_to_json).collect();
+    // Latest-page mode selects DESC (to get the newest matches); hand the
+    // client the same oldest-first shape as resume mode.
+    if before.is_some() {
+        messages.reverse();
+    }
     let next_before = if messages.len() as i64 == limit {
-        messages.last().map(|m| m.seq)
+        match before {
+            Some(_) => messages.first().map(|m| m.seq),
+            None => messages.last().map(|m| m.seq),
+        }
     } else {
         None
     };
