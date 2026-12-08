@@ -336,7 +336,7 @@ async fn file_row_by_id(pool: &PgPool, id: Uuid) -> Result<FileJson, ApiError> {
 }
 
 #[derive(Debug, Deserialize)]
-pub(crate) struct FileQuery {
+pub struct FileQuery {
     /// Session credential in URL form (see module docs): the `<img>` case.
     #[serde(default)]
     access_token: Option<String>,

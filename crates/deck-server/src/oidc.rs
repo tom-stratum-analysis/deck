@@ -59,7 +59,7 @@ type DiscoveredClient = CoreClient<
 pub const STATE_TTL: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Debug, Clone)]
-pub(crate) struct PendingLogin {
+pub struct PendingLogin {
     nonce: Nonce,
     created: Instant,
 }
@@ -255,7 +255,7 @@ impl Oidc {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct CallbackParams {
+pub struct CallbackParams {
     code: Option<String>,
     state: Option<String>,
     error: Option<String>,

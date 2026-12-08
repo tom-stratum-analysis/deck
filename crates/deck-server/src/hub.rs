@@ -93,6 +93,12 @@ impl RingBuffer {
     }
 }
 
+impl Default for RingBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[derive(Debug)]
 struct ChannelHub {
     tx: tokio::sync::broadcast::Sender<Envelope>,
@@ -245,13 +251,12 @@ impl Hub {
         ch.tx.subscribe()
     }
 
-    /// Ring replay for a resume request: `Ok` = replay list (possibly
-    /// empty), `Err` = gap (ring does not cover `last_seq + 1`).
-    pub fn replay(&self, channel_id: Uuid, last_seq: i64) -> Result<Vec<Envelope>, ()> {
-        let g = self.lock();
-        match g.get(&channel_id) {
-            None => Ok(Vec::new()), // never had traffic: nothing to replay
-            Some(ch) => ch.ring.replay_after(last_seq).ok_or(()),
+    /// Ring replay for a resume request: `Some` = replay list (possibly
+    /// empty), `None` = gap (ring does not cover `last_seq + 1`).
+    pub fn replay(&self, channel_id: Uuid, last_seq: i64) -> Option<Vec<Envelope>> {
+        match self.lock().get(&channel_id) {
+            None => Some(Vec::new()), // never had traffic: nothing to replay
+            Some(ch) => ch.ring.replay_after(last_seq),
         }
     }
 

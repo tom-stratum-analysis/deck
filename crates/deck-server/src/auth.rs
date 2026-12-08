@@ -166,6 +166,23 @@ pub async fn rotate_refresh(pool: &PgPool, presented: &str) -> Result<String, St
         tx.commit()
             .await
             .map_err(|e| format!("cannot commit family revocation: {e}"))?;
+        // C7b: security signal — a replay means the family is compromised.
+        // The revocation is already committed, so the audit write is
+        // best-effort: a failed row here must not (and cannot) un-revoke
+        // the family.
+        crate::audit::record_best_effort(
+            pool,
+            &crate::audit::AuditEvent {
+                actor_id: Some(user_id),
+                source: crate::audit::ActorSource::User,
+                actor_email: None,
+                action: crate::audit::AuditAction::REFRESH_REPLAY,
+                target_type: Some("refresh_token_family"),
+                target_id: Some(family_id.to_string()),
+                meta: serde_json::json!({}),
+            },
+        )
+        .await;
         return Err("reused refresh token — entire token family revoked".to_string());
     }
 

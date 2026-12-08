@@ -2587,6 +2587,16 @@ async fn c7a_scim_lifecycle_and_oidc_guards() {
     assert_eq!(v["active"], true, "re-enabled");
 }
 
+/// Count rows of a single message by id (C7b retention assertions).
+async fn message_count(pool: &sqlx::PgPool, msg_id: &str) -> i64 {
+    let (n,): (i64,) = sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1")
+        .bind(msg_id)
+        .fetch_one(pool)
+        .await
+        .expect("message count");
+    n
+}
+
 /// Count regular files under `dir` recursively (including .tmp).
 fn count_files_under(dir: &std::path::Path) -> u64 {
     let mut n = 0u64;
@@ -2604,4 +2614,456 @@ fn count_files_under(dir: &std::path::Path) -> u64 {
         }
     }
     n
+}
+
+/// Minimal RFC4180 row parser for the C7b export test. The export output
+/// is produced by this very server (and the test data's meta contains no
+/// newlines), so a single-line, well-formed row is guaranteed — this is a
+/// round-trip check of csv_field, not a general CSV parser.
+fn parse_csv_row(line: &str) -> Vec<String> {
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if quoted {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cur.push('"');
+                } else {
+                    quoted = false;
+                }
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' {
+            quoted = true;
+        } else if c == ',' {
+            cells.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    cells.push(cur);
+    cells
+}
+
+/// C7b: audit log + retention.
+///
+/// Audit: register / login / login_failed (both flavors — unknown email
+/// leaves actor_id NULL with the attempted email, wrong password carries
+/// the known actor) / invite write points; GET /admin/audit action filter
+/// + keyset pagination (cursor + non-overlapping pages); CSV export header,
+/// row count, and RFC4180 quoting of a meta value containing a comma.
+/// Retention: a 1-day policy + three backdated messages purges exactly the
+/// old one (reaction + attachment link cascade, file blob preserved) and
+/// writes retention.purged; NULL policy is a no-op (keep-forever default).
+#[tokio::test]
+async fn c7b_audit_log_and_retention() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+    // Direct DB handle for row-level assertions (audit_events, messages,
+    // reactions, files, company_settings).
+    let pool = sqlx::PgPool::connect(&pg)
+        .await
+        .expect("test pg url connects");
+
+    // ── audit write points ─────────────────────────────────────────────
+    let admin_email = format!("c7b-admin-{}@example.com", Uuid::new_v4());
+    let (access, _refresh, admin_user) =
+        register(&client, &base, &admin_email, "c7b-admin-pass-01")
+            .await
+            .expect("admin register");
+    let admin_id: Uuid = admin_user["id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .expect("admin id is a uuid");
+
+    // Wrong password on the (existing) account -> login_failed with the
+    // known actor.
+    let r = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({ "email": admin_email, "password": "***" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // Unknown email -> login_failed with actor_id NULL and the attempted
+    // email recorded.
+    let phantom_email = format!("c7b-phantom-{}@example.com", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({ "email": phantom_email, "password": "***" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 401);
+    // Correct login -> auth.login.
+    let r = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({ "email": admin_email, "password": "***" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "admin login 200");
+
+    // All three auth write points landed (the failed-unknown row carries
+    // the attempted email with actor_id NULL).
+    let (n_register, n_login, n_failed_known, n_failed_unknown): (i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT
+               (SELECT count(*) FROM audit_events WHERE action='auth.register' AND actor_id=$1),
+               (SELECT count(*) FROM audit_events WHERE action='auth.login' AND actor_id=$1),
+               (SELECT count(*) FROM audit_events WHERE action='auth.login_failed' AND actor_id=$1),
+               (SELECT count(*) FROM audit_events WHERE action='auth.login_failed'
+                  AND actor_email=$2 AND actor_id IS NULL)",
+        )
+        .bind(admin_id)
+        .bind(&phantom_email)
+        .fetch_one(&pool)
+        .await
+        .expect("auth audit counts");
+    assert!(n_register >= 1, "auth.register row exists");
+    assert!(n_login >= 1, "auth.login row exists");
+    assert!(
+        n_failed_known >= 1,
+        "wrong-password login_failed row exists"
+    );
+    assert!(
+        n_failed_unknown >= 1,
+        "unknown-email login_failed row exists with actor_id NULL"
+    );
+
+    // Invite -> admin.user_invited with target + meta {email, role}.
+    let member_email = format!("c7b-member-{}@example.com", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/admin/users"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "email": member_email, "display_name": "C7b Member" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "invite 200");
+    let v: serde_json::Value = r.json().await.unwrap();
+    let invited_id: Uuid = v["user"]["id"]
+        .as_str()
+        .and_then(|s| Uuid::parse_str(s).ok())
+        .expect("invited id is a uuid");
+    let (meta, ttype, tid): (serde_json::Value, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT meta, target_type, target_id FROM audit_events
+             WHERE action='admin.user_invited' AND actor_id=$1 AND target_id=$2
+             ORDER BY id DESC LIMIT 1",
+    )
+    .bind(admin_id)
+    .bind(invited_id.to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("invite audit row");
+    assert_eq!(ttype.as_deref(), Some("user"));
+    assert_eq!(tid.as_deref(), Some(invited_id.to_string().as_str()));
+    assert_eq!(
+        meta["email"], member_email,
+        "meta carries the invited email"
+    );
+    assert_eq!(meta["role"].as_str(), Some("member"));
+
+    // Non-admin access is 403.
+    let outsider_email = format!("c7b-outside-{}@example.com", Uuid::new_v4());
+    let (outsider_access, _, _) = register(&client, &base, &outsider_email, "c7b-outside-pass-01")
+        .await
+        .expect("outsider register");
+    let r = client
+        .get(format!("{base}/admin/audit"))
+        .bearer_auth(&outsider_access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403, "non-admin audit access is 403");
+
+    // ── list: filters + keyset pagination ─────────────────────────────
+    // This admin has exactly four rows so far (register, wrong-password
+    // login_failed, login, user_invited) — the unknown-email failure has a
+    // NULL actor and stays out of actor-scoped queries.
+    let r = client
+        .get(format!("{base}/admin/audit?actor_id={admin_id}&limit=50"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    let items: Vec<&serde_json::Value> =
+        v["items"].as_array().expect("items array").iter().collect();
+    assert_eq!(items.len(), 4, "four audit rows for this admin");
+    for action in [
+        "auth.register",
+        "auth.login",
+        "auth.login_failed",
+        "admin.user_invited",
+    ] {
+        assert!(
+            items.iter().any(|e| e["action"] == action),
+            "{action} present"
+        );
+    }
+    // id DESC order, and no cursor for a short page.
+    for w in items.windows(2) {
+        assert!(
+            w[0]["id"].as_i64().unwrap() > w[1]["id"].as_i64().unwrap(),
+            "rows ordered by id DESC"
+        );
+    }
+    assert!(v["next_before_id"].is_null(), "short page -> no cursor");
+
+    // Action filter (combined with the actor scope).
+    let r = client
+        .get(format!(
+            "{base}/admin/audit?action=auth.login&actor_id={admin_id}&limit=50"
+        ))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    let filtered: Vec<&serde_json::Value> =
+        v["items"].as_array().expect("items array").iter().collect();
+    assert!(!filtered.is_empty(), "action filter matches rows");
+    for it in &filtered {
+        assert_eq!(it["action"].as_str(), Some("auth.login"));
+        assert_eq!(it["actor_id"].as_str(), Some(admin_id.to_string().as_str()));
+    }
+
+    // Keyset pagination: two pages of 2 must not overlap and must cover
+    // all four rows.
+    let r = client
+        .get(format!("{base}/admin/audit?actor_id={admin_id}&limit=2"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    let page1: Vec<i64> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(page1.len(), 2);
+    let cursor: i64 = v["next_before_id"].as_i64().expect("full page -> cursor");
+    assert_eq!(cursor, *page1.last().unwrap(), "cursor = last item id");
+    let r = client
+        .get(format!(
+            "{base}/admin/audit?actor_id={admin_id}&limit=2&before_id={cursor}"
+        ))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    let page2: Vec<i64> = v["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(page2.len(), 2);
+    assert!(v["next_before_id"].is_null(), "final page -> no cursor");
+    for a in &page1 {
+        assert!(!page2.contains(a), "pages do not overlap");
+        assert!(a > page2.first().unwrap(), "page 2 is strictly older");
+    }
+
+    // ── CSV export ─────────────────────────────────────────────────────
+    // A settings change touching two fields gives meta `{"fields":[...]}`
+    // with a comma — exercising the RFC4180 quoting path. registration_open
+    // is left alone so parallel tests can register freely; both touched
+    // fields are restored afterwards.
+    let (orig_mb,): (i32,) =
+        sqlx::query_scalar("SELECT max_upload_mb FROM company_settings WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .expect("settings row");
+    let r = client
+        .put(format!("{base}/admin/settings"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({ "max_upload_mb": 42, "retention_days": 1 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "settings PUT 200");
+
+    let n_rows: (i64,) =
+        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE actor_id = $1")
+            .bind(admin_id)
+            .fetch_one(&pool)
+            .await
+            .expect("export row count");
+    let r = client
+        .get(format!("{base}/admin/audit/export?actor_id={admin_id}"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let ct = r
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .expect("content-type")
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/csv"), "csv content type, got {ct}");
+    let csv: String = r.text().await.unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines.first().copied(),
+        Some("id,created_at,actor_source,actor_email,action,target_type,target_id,meta"),
+        "exact header line"
+    );
+    assert_eq!(
+        lines.len(),
+        n_rows.0 as usize + 1,
+        "header + one row per audit event"
+    );
+    // The settings row's meta contains a comma -> quoted cell that
+    // round-trips back to the compact JSON.
+    let settings_line = lines
+        .iter()
+        .find(|l| l.contains("admin.settings_changed"))
+        .expect("settings row in export");
+    let cells = parse_csv_row(settings_line);
+    assert_eq!(cells.len(), 8, "8 columns on the settings row");
+    let meta_cell = &cells[7];
+    assert!(
+        meta_cell.starts_with('"') && meta_cell.ends_with('"'),
+        "comma-bearing meta is quoted, got {meta_cell}"
+    );
+    let unquoted = meta_cell[1..meta_cell.len() - 1].replace("\"\"", "\"");
+    let meta_val: serde_json::Value =
+        serde_json::from_str(&unquoted).expect("meta cell is compact JSON");
+    let fields: Vec<&str> = meta_val["fields"]
+        .as_array()
+        .expect("fields array")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(fields.contains(&"max_upload_mb"));
+    assert!(fields.contains(&"retention_days"));
+
+    // ── retention sweep ────────────────────────────────────────────────
+    // A private channel of our own: other tests' 'general' traffic (and
+    // vice versa) is untouched.
+    let channel_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO channels (name, is_private) VALUES ($1, true) RETURNING id",
+    )
+    .bind(format!("c7b-retention-{}", Uuid::new_v4().as_simple()))
+    .fetch_one(&pool)
+    .await
+    .expect("retention channel");
+    // Three backdated messages (now-2d / now-1h / now) with distinct seqs.
+    let old_id = Uuid::new_v4().simple().to_string();
+    let mid_id = Uuid::new_v4().simple().to_string();
+    let new_id = Uuid::new_v4().simple().to_string();
+    for (id, seq, ts) in [
+        (&old_id, 1i64, "now() - interval '2 days'"),
+        (&mid_id, 2i64, "now() - interval '1 hour'"),
+        (&new_id, 3i64, "now()"),
+    ] {
+        sqlx::query(
+            "INSERT INTO messages (id, channel_id, seq, user_id, body, created_at)
+             VALUES ($1, $2, $3, $4, 'c7b retention probe', $5::timestamptz)",
+        )
+        .bind(id)
+        .bind(channel_id)
+        .bind(seq)
+        .bind(admin_id)
+        .bind(ts)
+        .execute(&pool)
+        .await
+        .expect("probe message insert");
+    }
+    // A reaction on the old message (must cascade) and an attached file
+    // blob (must survive — the dedup store is preserved).
+    sqlx::query("INSERT INTO reactions (message_id, emoji, user_id) VALUES ($1, '👍', $2)")
+        .bind(&old_id)
+        .bind(admin_id)
+        .execute(&pool)
+        .await
+        .expect("reaction insert");
+    let file_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO files (sha256, size, content_type, uploaded_by, name)
+         VALUES ($1, 10, 'text/plain', $2, 'c7b-probe.txt') RETURNING id",
+    )
+    .bind(format!("c7bprobe{}", Uuid::new_v4().simple()))
+    .bind(admin_id)
+    .fetch_one(&pool)
+    .await
+    .expect("file insert");
+    sqlx::query("INSERT INTO message_files (message_id, file_id, position) VALUES ($1, $2, 0)")
+        .bind(&old_id)
+        .bind(file_id)
+        .execute(&pool)
+        .await
+        .expect("attachment link insert");
+
+    // 1-day policy (set above): exactly the 2-day-old message goes.
+    let purged = deck_server::retention::retention_sweep(&pool).await;
+    assert_eq!(purged, Some(1), "sweep purges exactly the old message");
+
+    assert_eq!(message_count(&pool, &old_id).await, 0, "old message purged");
+    assert_eq!(
+        message_count(&pool, &mid_id).await,
+        1,
+        "1h-old message kept"
+    );
+    assert_eq!(message_count(&pool, &new_id).await, 1, "fresh message kept");
+    let (n_reactions, n_links, n_blobs): (i64, i64, i64) = sqlx::query_as(
+        "SELECT
+           (SELECT count(*) FROM reactions WHERE message_id = $1),
+           (SELECT count(*) FROM message_files WHERE message_id = $1),
+           (SELECT count(*) FROM files WHERE id = $2)",
+    )
+    .bind(&old_id)
+    .bind(file_id)
+    .fetch_one(&pool)
+    .await
+    .expect("cascade counts");
+    assert_eq!(n_reactions, 0, "reaction on the purged message cascaded");
+    assert_eq!(n_links, 0, "attachment link cascaded");
+    assert_eq!(n_blobs, 1, "file blob is preserved (dedup store)");
+
+    // retention.purged audit row (system actor, count + policy in meta).
+    let (purge_meta, purge_src): (serde_json::Value, String) = sqlx::query_as(
+        "SELECT meta, actor_source FROM audit_events
+             WHERE action='retention.purged' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("retention.purged row");
+    assert_eq!(purge_src, "system");
+    assert_eq!(purge_meta["count"], 1);
+    assert_eq!(purge_meta["retention_days"], 1);
+
+    // Restore the shared settings row, then confirm NULL = no-op.
+    sqlx::query(
+        "UPDATE company_settings SET retention_days = NULL, max_upload_mb = $1 WHERE id = 1",
+    )
+    .bind(orig_mb)
+    .execute(&pool)
+    .await
+    .expect("settings restore");
+    assert_eq!(
+        deck_server::retention::retention_sweep(&pool).await,
+        None,
+        "NULL policy (keep-forever default) is a no-op"
+    );
 }

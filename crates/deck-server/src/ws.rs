@@ -528,7 +528,7 @@ async fn process_frame(
                 }
                 join_channel(state, user_id, cid, channels, out_tx);
                 match state.hub.replay(cid, last_seq) {
-                    Ok(envs) => {
+                    Some(envs) => {
                         for env in envs {
                             let o = send_json(
                                 socket,
@@ -554,7 +554,7 @@ async fn process_frame(
                             return o;
                         }
                     }
-                    Err(()) => {
+                    None => {
                         // The ring does not cover the gap: the client must
                         // REST-fetch GET /channels/:id/messages?since=last_seq.
                         state

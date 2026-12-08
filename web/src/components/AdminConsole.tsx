@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
-import type { AdminTeam, AdminUser, CompanySettings } from "../types";
+import type { AdminTeam, AdminUser, AuditEvent, CompanySettings } from "../types";
 import { CopyIcon, ShieldIcon } from "./icons";
 
-type Tab = "users" | "teams" | "settings";
+type Tab = "users" | "teams" | "settings" | "audit";
 
 /** Shared small badge. */
 function Badge({ tone, children }: { tone: "brand" | "neutral" | "danger"; children: string }) {
@@ -487,6 +487,7 @@ function SettingsTab() {
   const [name, setName] = useState("");
   const [regOpen, setRegOpen] = useState(true);
   const [maxMb, setMaxMb] = useState("50");
+  const [retentionDays, setRetentionDays] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
@@ -501,6 +502,8 @@ function SettingsTab() {
         setName(s.company_name);
         setRegOpen(s.registration_open);
         setMaxMb(String(s.max_upload_mb));
+        // "" (empty) = null = keep forever.
+        setRetentionDays(s.retention_days === null ? "" : String(s.retention_days));
       })
       .catch((e) => {
         if (!cancelled)
@@ -520,6 +523,16 @@ function SettingsTab() {
       setError("Max upload must be a whole number between 1 and 1024 (MB).");
       return;
     }
+    // Empty = null (keep forever); otherwise a whole day count 1..=3650.
+    let retentionDaysJson: number | null = null;
+    if (retentionDays.trim() !== "") {
+      const d = Number(retentionDays);
+      if (!Number.isInteger(d) || d < 1 || d > 3650) {
+        setError("Retention must be a whole number of days between 1 and 3650, or blank.");
+        return;
+      }
+      retentionDaysJson = d;
+    }
     setSaving(true);
     setError(null);
     try {
@@ -527,6 +540,7 @@ function SettingsTab() {
         company_name: name.trim() || "Company",
         registration_open: regOpen,
         max_upload_mb: mb,
+        retention_days: retentionDaysJson,
       });
       setSaved(true);
       window.setTimeout(() => setSaved(false), 1500);
@@ -579,6 +593,24 @@ function SettingsTab() {
             className={`${input} max-w-[140px]`}
           />
         </label>
+        <label className="block text-sm text-ink-300">
+          <span className="mb-1.5 block text-[11px] font-semibold tracking-wider text-ink-700 uppercase">
+            Retention (days, blank = keep forever)
+          </span>
+          <input
+            type="number"
+            min={1}
+            max={3650}
+            value={retentionDays}
+            onChange={(e) => setRetentionDays(e.target.value)}
+            placeholder="e.g. 90"
+            className={`${input} max-w-[140px]`}
+          />
+          <span className="mt-1.5 block text-[11px] text-ink-700">
+            A daily sweep deletes messages older than this; reactions and
+            attachments' links cascade, file blobs are kept.
+          </span>
+        </label>
         <ErrorNote msg={error} />
         <div className="flex items-center justify-end gap-3 border-t border-shell-600/30 pt-3">
           {saved && <span className="text-xs text-brand-300">Saved</span>}
@@ -592,6 +624,250 @@ function SettingsTab() {
           </button>
         </div>
       </div>
+    </div>
+  );
+}
+
+// ── Audit tab (C7b) ───────────────────────────────────────────────────────
+
+/** Action badge tone: security events stand out, the rest stay quiet. */
+function actionTone(action: string): "brand" | "neutral" | "danger" {
+  if (
+    action === "auth.login_failed" ||
+    action === "auth.refresh_replay" ||
+    action === "admin.user_deactivated"
+  ) {
+    return "danger";
+  }
+  if (action === "retention.purged" || action === "admin.settings_changed") {
+    return "brand";
+  }
+  return "neutral";
+}
+
+/** Local calendar date as YYYYMMDD for the export file name. */
+function localDateStamp(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}`;
+}
+
+/**
+ * C7b: audit-log viewer. Filters by exact action, pages older via
+ * `next_before_id`, and downloads the full (capped) CSV. Rows are
+ * append-only server-side — nothing here mutates them.
+ */
+function AuditTab() {
+  const { api } = useAuth();
+  const [actionFilter, setActionFilter] = useState("");
+  const [appliedAction, setAppliedAction] = useState<string | null>(null);
+  const [items, setItems] = useState<AuditEvent[]>([]);
+  const [nextBeforeId, setNextBeforeId] = useState<number | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [exporting, setExporting] = useState(false);
+
+  const loadFirst = useCallback(
+    async (action: string | null) => {
+      setLoading(true);
+      setError(null);
+      try {
+        const page = await api.auditLog(
+          action ? { action, limit: 50 } : { limit: 50 },
+        );
+        setItems(page.items);
+        setNextBeforeId(page.next_before_id);
+      } catch (e) {
+        setError(e instanceof ApiError ? e.message : "Could not load the audit log.");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    void loadFirst(null);
+  }, [loadFirst]);
+
+  const search = (e: FormEvent) => {
+    e.preventDefault();
+    const a = actionFilter.trim();
+    setAppliedAction(a === "" ? null : a);
+    void loadFirst(a === "" ? null : a);
+  };
+
+  const loadOlder = async () => {
+    if (nextBeforeId === null) return;
+    setLoadingMore(true);
+    setError(null);
+    try {
+      const page = await api.auditLog(
+        appliedAction
+          ? { action: appliedAction, limit: 50, before_id: nextBeforeId }
+          : { limit: 50, before_id: nextBeforeId },
+      );
+      // Keyset pages never overlap; append older rows below the current ones.
+      setItems((prev) => [...prev, ...page.items]);
+      setNextBeforeId(page.next_before_id);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Could not load older rows.");
+    } finally {
+      setLoadingMore(false);
+    }
+  };
+
+  const downloadCsv = async () => {
+    setExporting(true);
+    setError(null);
+    try {
+      const blob = await api.auditCsv(
+        appliedAction ? { action: appliedAction } : {},
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `deck-audit-${localDateStamp(new Date())}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "CSV export failed.");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <form
+        onSubmit={(e) => search(e)}
+        className="flex flex-wrap items-center gap-2"
+      >
+        <input
+          value={actionFilter}
+          onChange={(e) => setActionFilter(e.target.value)}
+          placeholder="Filter by action (e.g. auth.login_failed)"
+          className={`${input} max-w-sm`}
+          aria-label="Filter audit rows by action"
+        />
+        <button type="submit" className={primaryBtn}>
+          Search
+        </button>
+        {appliedAction !== null && (
+          <button
+            type="button"
+            className={ghostBtn}
+            onClick={() => {
+              setActionFilter("");
+              setAppliedAction(null);
+              void loadFirst(null);
+            }}
+          >
+            Clear filter
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={exporting}
+          onClick={() => void downloadCsv()}
+          className={`${ghostBtn} border border-shell-600/50`}
+          title="Download the audit log as CSV (up to 50 000 rows)"
+        >
+          {exporting ? "Exporting…" : "Download CSV"}
+        </button>
+      </form>
+
+      <ErrorNote msg={error} />
+      <div className="overflow-x-auto rounded-xl border border-shell-600/40">
+        <table className="w-full border-collapse">
+          <thead className="bg-shell-850">
+            <tr>
+              <th className={th}>Time</th>
+              <th className={th}>Actor</th>
+              <th className={th}>Action</th>
+              <th className={th}>Target</th>
+              <th className={th}>Meta</th>
+            </tr>
+          </thead>
+          <tbody>
+            {loading && (
+              <tr>
+                <td colSpan={5} className="px-3 py-6 text-center text-xs text-ink-700">
+                  Loading…
+                </td>
+              </tr>
+            )}
+            {!loading && items.length === 0 && (
+              <tr>
+                <td colSpan={5} className="px-3 py-6 text-center text-xs text-ink-700">
+                  No audit rows{appliedAction ? ` for '${appliedAction}'` : " yet"}.
+                </td>
+              </tr>
+            )}
+            {items.map((ev, i) => (
+              <tr
+                key={ev.id}
+                className={`border-t border-shell-600/20 align-top hover:bg-shell-750/60 ${
+                  i % 2 === 1 ? "bg-shell-850/50" : ""
+                }`}
+              >
+                <td className={`${td} whitespace-nowrap text-ink-500`}>
+                  {fmtWhen(ev.created_at)}
+                </td>
+                <td className={td}>
+                  <span className="text-ink-100">
+                    {ev.actor_email ?? (
+                      <span className="text-ink-700 italic">unknown</span>
+                    )}
+                  </span>
+                  <span className="ml-1.5">
+                    <Badge tone={ev.actor_source === "user" ? "neutral" : "brand"}>
+                      {ev.actor_source}
+                    </Badge>
+                  </span>
+                </td>
+                <td className={td}>
+                  <Badge tone={actionTone(ev.action)}>{ev.action}</Badge>
+                </td>
+                <td className={`${td} whitespace-nowrap text-ink-500`}>
+                  {ev.target_type ? (
+                    <>
+                      {ev.target_type}
+                      {ev.target_id && <span className="text-ink-700"> {ev.target_id}</span>}
+                    </>
+                  ) : (
+                    <span className="text-ink-700">—</span>
+                  )}
+                </td>
+                <td className={`${td} min-w-[180px]`}>
+                  <details className="text-[11px]">
+                    <summary className="cursor-pointer text-ink-500 hover:text-ink-300">
+                      {Object.keys(ev.meta).length > 0 ? "show" : "empty"}
+                    </summary>
+                    <pre className="mt-1 overflow-x-auto rounded-md bg-shell-950 p-2 font-mono text-[11px] text-ink-300">
+                      {JSON.stringify(ev.meta, null, 2)}
+                    </pre>
+                  </details>
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      {nextBeforeId !== null && (
+        <div className="flex justify-center">
+          <button
+            type="button"
+            disabled={loadingMore}
+            onClick={() => void loadOlder()}
+            className={`${primaryBtn}`}
+          >
+            {loadingMore ? "Loading…" : "Load older"}
+          </button>
+        </div>
+      )}
     </div>
   );
 }
@@ -627,12 +903,14 @@ export function AdminConsole() {
         <nav className="ml-6 flex items-center gap-1">
           {tabBtn("users", "Users")}
           {tabBtn("teams", "Teams")}
+          {tabBtn("audit", "Audit")}
           {tabBtn("settings", "Settings")}
         </nav>
       </header>
       <div className="min-h-0 flex-1 overflow-y-auto p-5">
         {tab === "users" && <UsersTab />}
         {tab === "teams" && <TeamsTab />}
+        {tab === "audit" && <AuditTab />}
         {tab === "settings" && <SettingsTab />}
       </div>
     </div>

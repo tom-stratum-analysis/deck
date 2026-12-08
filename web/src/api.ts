@@ -1,6 +1,7 @@
 import type {
   AdminTeam,
   AdminUser,
+  AuditPage,
   Channel,
   CompanySettings,
   DirectoryUser,
@@ -482,6 +483,40 @@ export class Api {
 
   async updateCompanySettings(patch: Partial<CompanySettings>): Promise<CompanySettings> {
     return this.request<CompanySettings>("/admin/settings", { method: "PUT", json: patch });
+  }
+
+  // ── C7b: audit log ─────────────────────────────────────────────────────
+
+  /**
+   * C7b: paged audit log (newest first). `limit` is clamped to 1..=200
+   * server-side (default 50); pass `before_id` from a previous page's
+   * `next_before_id` to load older rows.
+   */
+  async auditLog(opts: {
+    action?: string;
+    actor_id?: string;
+    limit?: number;
+    before_id?: number;
+  } = {}): Promise<AuditPage> {
+    const params = new URLSearchParams();
+    if (opts.action) params.set("action", opts.action);
+    if (opts.actor_id) params.set("actor_id", opts.actor_id);
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.before_id !== undefined) params.set("before_id", String(opts.before_id));
+    return this.request<AuditPage>(`/admin/audit?${params.toString()}`);
+  }
+
+  /**
+   * C7b: the audit log as CSV (text/csv, up to 50 000 rows). Returns the
+   * blob; the caller drops it into a download link. Same 401-rotation
+   * contract as the JSON path.
+   */
+  async auditCsv(opts: { action?: string; actor_id?: string } = {}): Promise<Blob> {
+    const params = new URLSearchParams();
+    if (opts.action) params.set("action", opts.action);
+    if (opts.actor_id) params.set("actor_id", opts.actor_id);
+    const res = await this.raw(`/admin/audit/export?${params.toString()}`);
+    return res.blob();
   }
 
   /** Login (no bearer needed; no 401 retry). */

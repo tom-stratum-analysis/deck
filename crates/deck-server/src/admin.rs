@@ -17,6 +17,7 @@ use uuid::Uuid;
 use rand::Rng;
 
 use crate::app::{ApiError, AppState};
+use crate::audit::{self, ActorSource, AuditAction, AuditEvent};
 use crate::auth;
 use crate::auth_api::TokenResponse;
 use crate::bearer::Bearer;
@@ -24,19 +25,25 @@ use crate::db;
 use crate::validate;
 
 /// Resolve the presenting Bearer token and verify admin role.
-async fn admin_user(state: &AppState, token: &str) -> Result<Uuid, ApiError> {
+/// Returns the admin's user id + email (C7b: both are needed as the actor
+/// for the audit rows the admin endpoints write).
+pub(crate) async fn admin_user(state: &AppState, token: &str) -> Result<(Uuid, String), ApiError> {
     let user_id = state
         .sessions
         .lookup(token)
         .ok_or_else(|| ApiError::unauthorized("access token is invalid or expired"))?;
-    let role: Option<String> = sqlx::query_scalar("SELECT role FROM users WHERE id = $1")
-        .bind(user_id)
-        .fetch_optional(&state.pool)
-        .await?;
-    match role.as_deref() {
-        Some("admin") => Ok(user_id),
-        Some(_) => Err(ApiError::forbidden("admin role required")),
-        None => Err(ApiError::unauthorized("user not found")),
+    let (role, email): (String, String) =
+        match sqlx::query_as("SELECT role, email FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(&state.pool)
+            .await?
+        {
+            Some(row) => row,
+            None => return Err(ApiError::unauthorized("user not found")),
+        };
+    match role.as_str() {
+        "admin" => Ok((user_id, email)),
+        _ => Err(ApiError::forbidden("admin role required")),
     }
 }
 
@@ -73,7 +80,7 @@ pub async fn list_users_admin(
     Bearer(token): Bearer,
     Query(params): Query<AdminUserListParams>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    admin_user(&state, &token).await?;
+    let (_admin_id, _admin_email) = admin_user(&state, &token).await?;
     let q = params.q.unwrap_or_default();
     let rows: Vec<AdminUserRow> = sqlx::query_as(
         "SELECT u.id, u.email, u.display_name, u.role, u.disabled_at,
@@ -133,7 +140,7 @@ pub async fn invite_user(
     Bearer(token): Bearer,
     Json(body): Json<InviteBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    admin_user(&state, &token).await?;
+    let (admin_id, admin_email) = admin_user(&state, &token).await?;
     let email = body.email.trim().to_string();
     validate::email(&email).map_err(ApiError::bad_request)?;
     let display_name = body.display_name.trim();
@@ -175,6 +182,21 @@ pub async fn invite_user(
         .bind(user_id)
         .execute(&state.pool)
         .await?;
+    // C7b: audit (best-effort — no surrounding transaction). The temp
+    // password is deliberately NOT part of the meta.
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(admin_id),
+            source: ActorSource::User,
+            actor_email: Some(admin_email),
+            action: AuditAction::USER_INVITED,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({ "email": email, "role": role }),
+        },
+    )
+    .await;
 
     let user = crate::auth_api::fetch_user(&state.pool, user_id).await?;
     Ok(Json(serde_json::json!({
@@ -191,7 +213,7 @@ pub async fn deactivate_user(
     Bearer(token): Bearer,
     Path(user_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    admin_user(&state, &token).await?;
+    let (admin_id, admin_email) = admin_user(&state, &token).await?;
     let target: Option<(String, Option<DateTime<Utc>>)> =
         sqlx::query_as("SELECT role, disabled_at FROM users WHERE id = $1")
             .bind(user_id)
@@ -225,6 +247,20 @@ pub async fn deactivate_user(
         .map_err(ApiError::internal)?;
     state.sessions.revoke_user(user_id);
     state.hub.remove_user(user_id);
+    // C7b: audit (best-effort — no surrounding transaction).
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(admin_id),
+            source: ActorSource::User,
+            actor_email: Some(admin_email),
+            action: AuditAction::USER_DEACTIVATED,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({ "role": role }),
+        },
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -235,7 +271,7 @@ pub async fn enable_user(
     Bearer(token): Bearer,
     Path(user_id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
-    admin_user(&state, &token).await?;
+    let (admin_id, admin_email) = admin_user(&state, &token).await?;
     let result = sqlx::query(
         "UPDATE users SET disabled_at = NULL WHERE id = $1 AND disabled_at IS NOT NULL",
     )
@@ -245,6 +281,20 @@ pub async fn enable_user(
     if result.rows_affected() == 0 {
         return Err(ApiError::not_found("user not found"));
     }
+    // C7b: audit (best-effort — no surrounding transaction).
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(admin_id),
+            source: ActorSource::User,
+            actor_email: Some(admin_email),
+            action: AuditAction::USER_ENABLED,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({}),
+        },
+    )
+    .await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -261,7 +311,7 @@ pub async fn set_user_role(
     Path(user_id): Path<Uuid>,
     Json(body): Json<RoleBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    admin_user(&state, &token).await?;
+    let (admin_id, admin_email) = admin_user(&state, &token).await?;
     if !valid_role(&body.role) {
         return Err(ApiError::bad_request("role must be 'member' or 'admin'"));
     }
@@ -289,6 +339,20 @@ pub async fn set_user_role(
         .bind(&body.role)
         .execute(&state.pool)
         .await?;
+    // C7b: audit (best-effort — no surrounding transaction).
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(admin_id),
+            source: ActorSource::User,
+            actor_email: Some(admin_email),
+            action: AuditAction::USER_ROLE_CHANGED,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({ "old": current_role, "new": body.role }),
+        },
+    )
+    .await;
     Ok(Json(
         serde_json::json!({ "id": user_id, "role": body.role }),
     ))
@@ -343,6 +407,20 @@ pub async fn change_password(
         .await
         .map_err(ApiError::internal)?;
     state.sessions.revoke_user(user_id);
+    // C7b: audit (best-effort — no surrounding transaction).
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(user_id),
+            source: ActorSource::User,
+            actor_email: None,
+            action: AuditAction::PASSWORD_CHANGED,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({}),
+        },
+    )
+    .await;
     Ok(Json(
         crate::auth_api::token_response(&state, user_id).await?,
     ))
@@ -355,7 +433,7 @@ pub async fn list_teams(
     State(state): State<AppState>,
     Bearer(token): Bearer,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    admin_user(&state, &token).await?;
+    let (_admin_id, _admin_email) = admin_user(&state, &token).await?;
     let rows: Vec<(Uuid, String, i64)> = sqlx::query_as(
         "SELECT t.id, t.name, (SELECT count(*) FROM memberships m WHERE m.team_id = t.id)
          FROM teams t ORDER BY t.name COLLATE \"C\", t.id",
@@ -384,7 +462,7 @@ pub async fn create_team(
     Bearer(token): Bearer,
     Json(body): Json<CreateTeamBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    admin_user(&state, &token).await?;
+    let (admin_id, admin_email) = admin_user(&state, &token).await?;
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(ApiError::bad_request("name must be 1..=100 chars"));
@@ -444,6 +522,21 @@ pub async fn create_team(
             .execute(&mut *tx)
             .await?;
     }
+    // C7b: audit in the SAME transaction. If the audit INSERT fails the
+    // team creation rolls back (deliberate — see the policy in audit.rs).
+    audit::record_tx(
+        &mut tx,
+        &AuditEvent {
+            actor_id: Some(admin_id),
+            source: ActorSource::User,
+            actor_email: Some(admin_email),
+            action: AuditAction::TEAM_CREATED,
+            target_type: Some("team"),
+            target_id: Some(team_id.to_string()),
+            meta: serde_json::json!({ "name": name, "member_count": member_ids.len() }),
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok((
         StatusCode::CREATED,
@@ -477,7 +570,7 @@ pub async fn create_channel_admin(
     Bearer(token): Bearer,
     Json(body): Json<AdminChannelBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    let admin_id = admin_user(&state, &token).await?;
+    let (admin_id, admin_email) = admin_user(&state, &token).await?;
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(ApiError::bad_request("name must be 1..=100 chars"));
@@ -511,6 +604,20 @@ pub async fn create_channel_admin(
         .bind(admin_id)
         .execute(&mut *tx)
         .await?;
+    // C7b: audit in the SAME transaction (deliberate — see audit.rs policy).
+    audit::record_tx(
+        &mut tx,
+        &AuditEvent {
+            actor_id: Some(admin_id),
+            source: ActorSource::User,
+            actor_email: Some(admin_email),
+            action: AuditAction::CHANNEL_CREATED,
+            target_type: Some("channel"),
+            target_id: Some(channel_id.to_string()),
+            meta: serde_json::json!({ "name": name, "is_private": body.is_private }),
+        },
+    )
+    .await?;
     tx.commit().await?;
     Ok((
         StatusCode::CREATED,
@@ -525,6 +632,8 @@ pub struct CompanySettingsJson {
     pub company_name: String,
     pub registration_open: bool,
     pub max_upload_mb: i32,
+    /// C7b: NULL = keep messages forever (the default).
+    pub retention_days: Option<i32>,
 }
 
 /// GET /admin/settings — row 1 (seeded by migration 0008).
@@ -532,7 +641,7 @@ pub async fn get_admin_settings(
     State(state): State<AppState>,
     Bearer(token): Bearer,
 ) -> Result<Json<CompanySettingsJson>, ApiError> {
-    admin_user(&state, &token).await?;
+    let (_admin_id, _admin_email) = admin_user(&state, &token).await?;
     Ok(Json(get_admin_settings_inner(&state.pool).await?))
 }
 
@@ -542,6 +651,10 @@ pub struct CompanySettingsBody {
     pub company_name: Option<String>,
     pub registration_open: Option<bool>,
     pub max_upload_mb: Option<i32>,
+    /// Tri-state: field omitted = keep the current policy; explicit null =
+    /// keep-forever; a number = the retention policy in days (1..=3650).
+    #[serde(default)]
+    pub retention_days: Option<Option<i32>>,
 }
 
 /// PUT /admin/settings — partial update of row 1.
@@ -550,7 +663,7 @@ pub async fn put_admin_settings(
     Bearer(token): Bearer,
     Json(body): Json<CompanySettingsBody>,
 ) -> Result<Json<CompanySettingsJson>, ApiError> {
-    admin_user(&state, &token).await?;
+    let (admin_id, admin_email) = admin_user(&state, &token).await?;
     let company_name = body.company_name.as_deref().map(str::trim);
     if let Some(name) = company_name {
         if name.is_empty() || name.chars().count() > 100 {
@@ -562,26 +675,72 @@ pub async fn put_admin_settings(
             return Err(ApiError::bad_request("max_upload_mb must be 1..=1024"));
         }
     }
+    if let Some(Some(days)) = &body.retention_days {
+        if !(1..=3650).contains(days) {
+            return Err(ApiError::bad_request(
+                "retention_days must be 1..=3650 (null = keep forever)",
+            ));
+        }
+    }
     sqlx::query(
         "UPDATE company_settings
          SET company_name = COALESCE($1, company_name),
              registration_open = COALESCE($2, registration_open),
              max_upload_mb = COALESCE($3, max_upload_mb),
+             retention_days = CASE
+                 WHEN $4 THEN retention_days
+                 WHEN $5 IS NULL THEN NULL
+                 ELSE $5
+             END,
              updated_at = now()
          WHERE id = 1",
     )
     .bind(body.company_name.as_deref())
     .bind(body.registration_open)
     .bind(body.max_upload_mb)
+    .bind(body.retention_days.is_none())
+    .bind(body.retention_days.unwrap_or(None))
     .execute(&state.pool)
     .await?;
+    // C7b: audit which fields changed (best-effort — no tx here).
+    let mut fields: Vec<&str> = Vec::new();
+    if body.company_name.is_some() {
+        fields.push("company_name");
+    }
+    if body.registration_open.is_some() {
+        fields.push("registration_open");
+    }
+    if body.max_upload_mb.is_some() {
+        fields.push("max_upload_mb");
+    }
+    if body.retention_days.is_some() {
+        fields.push("retention_days");
+    }
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(admin_id),
+            source: ActorSource::User,
+            actor_email: Some(admin_email),
+            action: AuditAction::SETTINGS_CHANGED,
+            target_type: Some("company_settings"),
+            target_id: None,
+            meta: serde_json::json!({ "fields": fields }),
+        },
+    )
+    .await;
     get_admin_settings_inner(&state.pool).await.map(Json)
 }
 
 /// Shared read for GET/PUT (kept private; the handlers carry the auth).
 async fn get_admin_settings_inner(pool: &sqlx::PgPool) -> Result<CompanySettingsJson, ApiError> {
-    let (company_name, registration_open, max_upload_mb): (String, bool, i32) = sqlx::query_as(
-        "SELECT company_name, registration_open, max_upload_mb
+    let (company_name, registration_open, max_upload_mb, retention_days): (
+        String,
+        bool,
+        i32,
+        Option<i32>,
+    ) = sqlx::query_as(
+        "SELECT company_name, registration_open, max_upload_mb, retention_days
              FROM company_settings WHERE id = 1",
     )
     .fetch_one(pool)
@@ -590,5 +749,6 @@ async fn get_admin_settings_inner(pool: &sqlx::PgPool) -> Result<CompanySettings
         company_name,
         registration_open,
         max_upload_mb,
+        retention_days,
     })
 }

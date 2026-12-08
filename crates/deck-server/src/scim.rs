@@ -283,7 +283,7 @@ async fn deactivate(state: &AppState, user_id: Uuid) -> Result<(), ApiError> {
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-pub(crate) struct ListQuery {
+pub struct ListQuery {
     start_index: Option<u32>,
     count: Option<u32>,
 }
@@ -504,6 +504,22 @@ pub async fn create_user(
             return scim_internal(&e);
         }
     }
+    // C7b: audit (best-effort — no surrounding transaction). The SCIM
+    // caller is the IdP, not a Deck account: actor_id/email stay NULL and
+    // the source marks the row 'scim'. No password values are recorded.
+    crate::audit::record_best_effort(
+        &state.pool,
+        &crate::audit::AuditEvent {
+            actor_id: None,
+            source: crate::audit::ActorSource::Scim,
+            actor_email: None,
+            action: crate::audit::AuditAction::SCIM_CREATE,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({ "email": email, "role": role, "active": active }),
+        },
+    )
+    .await;
     let Some(row) = fetch_row(&state.pool, user_id).await else {
         return scim_internal(&ApiError::internal(""));
     };
@@ -525,7 +541,7 @@ struct PatchOp {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct PatchBody {
+pub struct PatchBody {
     ops: Vec<PatchOp>,
 }
 
@@ -780,6 +796,27 @@ pub async fn patch_user(
             row = fresh;
         }
     }
+    // C7b: audit (best-effort). Paths are recorded, never values — a
+    // password op leaves no secret in the trail.
+    crate::audit::record_best_effort(
+        &state.pool,
+        &crate::audit::AuditEvent {
+            actor_id: None,
+            source: crate::audit::ActorSource::Scim,
+            actor_email: None,
+            action: crate::audit::AuditAction::SCIM_PATCH,
+            target_type: Some("user"),
+            target_id: Some(id.to_string()),
+            meta: serde_json::json!({
+                "paths": body
+                    .ops
+                    .iter()
+                    .map(|op| op.path.as_deref().unwrap_or(""))
+                    .collect::<Vec<_>>(),
+            }),
+        },
+    )
+    .await;
     let Some(fresh) = fetch_row(&state.pool, id).await else {
         return scim_internal(&ApiError::internal(""));
     };
@@ -817,6 +854,21 @@ pub async fn delete_user(
         if let Err(e) = deactivate(&state, id).await {
             return scim_internal(&e);
         }
+        // C7b: audit (best-effort) — only when this call actually
+        // deactivated something (idempotent no-ops are not audited).
+        crate::audit::record_best_effort(
+            &state.pool,
+            &crate::audit::AuditEvent {
+                actor_id: None,
+                source: crate::audit::ActorSource::Scim,
+                actor_email: None,
+                action: crate::audit::AuditAction::SCIM_DELETE,
+                target_type: Some("user"),
+                target_id: Some(id.to_string()),
+                meta: serde_json::json!({ "role": row.role }),
+            },
+        )
+        .await;
     }
     StatusCode::NO_CONTENT.into_response()
 }

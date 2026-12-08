@@ -1,32 +1,10 @@
 //! Deck — single-company self-hosted chat.
 //!
 //! CLI entry point: `deck serve` (default) starts the HTTP server;
-//! `deck init` runs the first-run setup wizard.
-
-mod admin;
-mod app;
-mod auth;
-mod auth_api;
-mod bearer;
-mod config;
-mod db;
-mod digest;
-mod envfile;
-mod files_api;
-mod hub;
-mod init;
-mod ldap;
-mod mentions;
-mod messages;
-mod metrics;
-mod notifications;
-mod oidc;
-mod scim;
-mod sessions;
-mod sso;
-mod static_srv;
-mod validate;
-mod ws;
+//! `deck init` runs the first-run setup wizard. All server modules live in
+//! the `deck-server` library target (lib.rs) so integration tests can call
+//! pure functions (audit CSV quoting, retention sweep) directly; this is a
+//! thin CLI wrapper around it.
 
 use std::sync::Arc;
 
@@ -35,6 +13,10 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+
+use deck_server::{
+    app, config, db, digest, envfile, hub, init, metrics, retention, sessions, sso, validate,
+};
 
 #[derive(Parser)]
 #[command(
@@ -164,6 +146,28 @@ async fn serve() -> ExitCode {
             "disabled (no DECK_SCIM_TOKEN)"
         }
     );
+
+    // C7b: message retention sweep. Daily (first run 5 min after boot, then
+    // every 24h) it deletes messages older than company_settings.retention_days
+    // when that policy is set; NULL (the default) = keep forever, so the
+    // sweep is a no-op unless an admin opts in. See retention.rs.
+    retention::spawn(pool.clone());
+    // Log the policy in effect at boot (one cheap read; the sweep itself
+    // re-reads it daily, so drift here is cosmetic only).
+    match sqlx::query_scalar::<_, Option<i32>>(
+        "SELECT retention_days FROM company_settings WHERE id = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    {
+        Ok(Some(days)) => {
+            println!("retention: daily sweep enabled (policy: {days} days)")
+        }
+        Ok(None) => {
+            println!("retention: daily sweep enabled (policy: keep-forever until an admin sets a retention policy)")
+        }
+        Err(e) => eprintln!("retention: could not read the current policy at startup: {e}"),
+    }
 
     // Shared state: Postgres is the only durable store; hub/sessions/metrics
     // are in-memory (single node by design — multi-node later = stateless

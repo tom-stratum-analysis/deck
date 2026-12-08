@@ -10,8 +10,8 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 use crate::{
-    admin, auth_api, files_api, hub::Hub, ldap, messages, metrics::Metrics, notifications, oidc,
-    scim, sessions::Sessions, sso, static_srv, ws,
+    admin, admin_audit, auth_api, files_api, hub::Hub, ldap, messages, metrics::Metrics,
+    notifications, oidc, scim, sessions::Sessions, sso, static_srv, ws,
 };
 
 /// Shared application state, passed to every handler via axum State.
@@ -214,6 +214,10 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
                 "/admin/settings",
                 get(admin::get_admin_settings).put(admin::put_admin_settings),
             )
+            // C7b: audit-log viewer (keyset-paged) + CSV export. Same
+            // admin gate as the rest of the console.
+            .route("/admin/audit", get(admin_audit::list_audit))
+            .route("/admin/audit/export", get(admin_audit::export_audit))
             .route("/ws", get(ws::ws_upgrade))
             .with_state(state),
         web_dist,

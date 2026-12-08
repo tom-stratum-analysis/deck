@@ -202,6 +202,20 @@ async fn resolve_inner(state: &AppState, id: &SsoIdentity) -> Result<SsoResoluti
             return match provision(state, id).await {
                 Ok(ProvisionOutcome::Created(user_id)) => {
                     let _ = stamp_last_login(state, user_id).await;
+                    // C7b: audit (best-effort — no surrounding transaction).
+                    crate::audit::record_best_effort(
+                        &state.pool,
+                        &crate::audit::AuditEvent {
+                            actor_id: Some(user_id),
+                            source: crate::audit::ActorSource::Sso,
+                            actor_email: Some(id.email.clone()),
+                            action: crate::audit::AuditAction::SSO_LOGIN,
+                            target_type: Some("user"),
+                            target_id: Some(user_id.to_string()),
+                            meta: json!({ "provider": id.provider, "provisioned": true }),
+                        },
+                    )
+                    .await;
                     Ok(SsoResolution::Provisioned(user_id))
                 }
                 // Lost a race: the row exists now — re-resolve it.
@@ -260,6 +274,20 @@ async fn resolve_inner(state: &AppState, id: &SsoIdentity) -> Result<SsoResoluti
         };
 
         let _ = stamp_last_login(state, user_id).await;
+        // C7b: audit (best-effort — no surrounding transaction).
+        crate::audit::record_best_effort(
+            &state.pool,
+            &crate::audit::AuditEvent {
+                actor_id: Some(user_id),
+                source: crate::audit::ActorSource::Sso,
+                actor_email: Some(id.email.clone()),
+                action: crate::audit::AuditAction::SSO_LOGIN,
+                target_type: Some("user"),
+                target_id: Some(user_id.to_string()),
+                meta: json!({ "provider": id.provider, "provisioned": false }),
+            },
+        )
+        .await;
         return Ok(SsoResolution::Login(user_id));
     }
     // Two consecutive races: two identities provisioning the same

@@ -14,6 +14,7 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use crate::app::{ApiError, AppState};
+use crate::audit::{self, ActorSource, AuditAction, AuditEvent};
 use crate::auth;
 use crate::bearer::Bearer;
 use crate::db;
@@ -213,6 +214,20 @@ pub async fn register(
         .bind(user_id)
         .execute(&state.pool)
         .await;
+    // C7b: audit (best-effort — no surrounding transaction).
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(user_id),
+            source: ActorSource::User,
+            actor_email: Some(email.clone()),
+            action: AuditAction::REGISTER,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({ "role": role }),
+        },
+    )
+    .await;
 
     Ok(Json(token_response(&state, user_id).await?))
 }
@@ -230,16 +245,58 @@ pub async fn login(
     .fetch_optional(&state.pool)
     .await?;
     let Some((user_id, stored_hash, disabled_at)) = row else {
+        // C7b: audit the failed attempt (actor unknown — the account does
+        // not exist; the attempted email is recorded instead).
+        audit::record_best_effort(
+            &state.pool,
+            &AuditEvent {
+                actor_id: None,
+                source: ActorSource::User,
+                actor_email: Some(email),
+                action: AuditAction::LOGIN_FAILED,
+                target_type: Some("user"),
+                target_id: None,
+                meta: serde_json::json!({ "reason": "unknown_email_or_password" }),
+            },
+        )
+        .await;
         return Err(ApiError::unauthorized("invalid email or password"));
     };
     // C6: disabled accounts cannot authenticate at all.
     if disabled_at.is_some() {
+        audit::record_best_effort(
+            &state.pool,
+            &AuditEvent {
+                actor_id: Some(user_id),
+                source: ActorSource::User,
+                actor_email: Some(email),
+                action: AuditAction::LOGIN_FAILED,
+                target_type: Some("user"),
+                target_id: Some(user_id.to_string()),
+                meta: serde_json::json!({ "reason": "account_disabled" }),
+            },
+        )
+        .await;
         return Err(ApiError::unauthorized("account disabled"));
     }
     // Constant-shape failure: wrong password and unknown email are identical.
     let valid = auth::verify_password(&body.password, &stored_hash)
         .map_err(|_| ApiError::unauthorized("invalid email or password"))?;
     if !valid {
+        // C7b: audit the failed attempt (actor known — the account exists).
+        audit::record_best_effort(
+            &state.pool,
+            &AuditEvent {
+                actor_id: Some(user_id),
+                source: ActorSource::User,
+                actor_email: Some(email),
+                action: AuditAction::LOGIN_FAILED,
+                target_type: Some("user"),
+                target_id: Some(user_id.to_string()),
+                meta: serde_json::json!({ "reason": "invalid_credentials" }),
+            },
+        )
+        .await;
         return Err(ApiError::unauthorized("invalid email or password"));
     }
     // C6: stamp the last login (informational for the admin console).
@@ -247,6 +304,20 @@ pub async fn login(
         .bind(user_id)
         .execute(&state.pool)
         .await;
+    // C7b: audit (best-effort — no surrounding transaction).
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id: Some(user_id),
+            source: ActorSource::User,
+            actor_email: Some(email),
+            action: AuditAction::LOGIN,
+            target_type: Some("user"),
+            target_id: Some(user_id.to_string()),
+            meta: serde_json::json!({}),
+        },
+    )
+    .await;
     Ok(Json(token_response(&state, user_id).await?))
 }
 
@@ -307,6 +378,25 @@ pub async fn logout(
             "provide access_token and/or refresh_token",
         ));
     }
+    // C7b: audit (best-effort). The actor is the user behind the access
+    // token when one was provided; a refresh-only logout has no actor.
+    let actor_id = body
+        .access_token
+        .as_deref()
+        .and_then(|t| state.sessions.lookup(t));
+    audit::record_best_effort(
+        &state.pool,
+        &AuditEvent {
+            actor_id,
+            source: ActorSource::User,
+            actor_email: None,
+            action: AuditAction::LOGOUT,
+            target_type: None,
+            target_id: None,
+            meta: serde_json::json!({}),
+        },
+    )
+    .await;
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 

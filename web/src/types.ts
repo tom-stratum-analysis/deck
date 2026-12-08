@@ -188,6 +188,31 @@ export interface CompanySettings {
   company_name: string;
   registration_open: boolean;
   max_upload_mb: number;
+  /** C7b: message retention in days; null = keep forever (the default). */
+  retention_days: number | null;
+}
+
+/** C7b: one audit_events row (admin viewer). */
+export interface AuditEvent {
+  id: number;
+  /** RFC3339. */
+  created_at: string;
+  actor_id: string | null;
+  actor_source: "user" | "system" | "scim" | "sso";
+  /** Denormalized: set even when actor_id is null (e.g. failed logins). */
+  actor_email: string | null;
+  /** Closed vocabulary (see deck-server audit.rs AuditAction). */
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  meta: Record<string, unknown>;
+}
+
+/** C7b: keyset page of audit rows (newest first). */
+export interface AuditPage {
+  items: AuditEvent[];
+  /** Keyset cursor for the next (older) page. null = no more. */
+  next_before_id: number | null;
 }
 
 /**
