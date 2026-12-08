@@ -44,6 +44,19 @@ tower-http = { version = "0.7", features = ["fs"] }
 ulid = "1"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
+# C10a: Web Push (VAPID signing + outbound send to push services; the
+# default isahc-client builds a static libcurl, keeping the binary
+# self-hosted with no system HTTP/TLS stack dependency).
+web-push = "0.11.0"
+# C10a: `deck vapid-gen` keypair generation — the SAME ES256 (P-256) key
+# type web-push signs with, so the printed private scalar is exactly what
+# DECK_VAPID_PRIVATE_KEY expects (base64url, no padding). pure-rust =
+# superboring, matching web-push's own jwt-simple constraint (no native
+# crypto on the signing path).
+jwt-simple = { version = "0.12", default-features = false, features = ["pure-rust"] }
+# C10a: base64url (no padding) VAPID key encoding, shared by vapid-gen,
+# the /me/vapid-public-key response, and the boot-time key parse.
+base64 = "0.22"
 
 [dev-dependencies]
 ctor = "0.4"

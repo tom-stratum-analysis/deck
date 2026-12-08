@@ -469,6 +469,28 @@ pub async fn post_message(
                     }),
                 },
             );
+            // C10a: Web Push fan-out — the OUT-OF-BAND twin of the user-lane
+            // publish above (machine.ts/client.ts are deliberately
+            // unchanged: push is the off-device channel, the WS envelope
+            // stays the in-app truth). Spawned after the commit, same
+            // guard: a rolled-back message never pushed. Best effort —
+            // see push.rs for the unbounded-spawn + no-retry rationale.
+            crate::push::spawn_push(
+                state.pool.clone(),
+                state.push.clone(),
+                crate::push::PushEvent {
+                    user_id: n.user_id,
+                    notification_id: n.notification_id,
+                    channel_id,
+                    seq,
+                    request_id: None,
+                    title: sender_name.clone(),
+                    body: crate::notifications::truncate_preview(
+                        &body,
+                        crate::notifications::PREVIEW_CHARS,
+                    ),
+                },
+            );
         }
     }
     Ok((

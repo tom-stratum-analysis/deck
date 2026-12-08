@@ -36,6 +36,10 @@ pub struct Config {
     /// C7a: SCIM v2 bearer token (DECK_SCIM_TOKEN). `None` = the entire
     /// /scim tree 404s.
     pub scim_token: Option<String>,
+    /// C10a: resolved Web Push (VAPID) config. `enabled == false` (both
+    /// env vars blank) = push off: the endpoints 503 and the fan-out is a
+    /// no-op (logged at boot).
+    pub push: crate::push::VapidConfig,
 }
 
 /// Path of the local env file (DECK_ENV_FILE, default `./deck.env`).
@@ -109,6 +113,13 @@ pub fn load() -> Result<Config, String> {
         .ok()
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
+    // C10a: Web Push (VAPID). Blank/blank = disabled (resolved by the
+    // pure, unit-tested `push::resolve_vapid`; a half-set pair or a
+    // non-mailto subject fails startup with a clear message).
+    let push = crate::push::resolve_vapid(
+        &std::env::var("DECK_VAPID_PRIVATE_KEY").unwrap_or_default(),
+        &std::env::var("DECK_VAPID_SUBJECT").unwrap_or_default(),
+    )?;
     Ok(Config {
         host,
         port,
@@ -120,6 +131,7 @@ pub fn load() -> Result<Config, String> {
         oidc,
         ldap,
         scim_token,
+        push,
     })
 }
 
@@ -149,6 +161,9 @@ mod tests {
         std::env::remove_var("DECK_LDAP_EMAIL_ATTR");
         std::env::remove_var("DECK_LDAP_NAME_ATTR");
         std::env::remove_var("DECK_SCIM_TOKEN");
+        // C10a: push is off unless configured.
+        std::env::remove_var("DECK_VAPID_PRIVATE_KEY");
+        std::env::remove_var("DECK_VAPID_SUBJECT");
         let c = load().expect("load with defaults");
         assert_eq!(c.host, std::net::IpAddr::from([127, 0, 0, 1]));
         assert_eq!(c.port, 8080);
@@ -162,6 +177,8 @@ mod tests {
         assert!(c.oidc.is_none());
         assert!(c.ldap.is_none());
         assert!(c.scim_token.is_none());
+        // C10a: push is disabled by default (no VAPID key configured).
+        assert!(!c.push.enabled);
 
         std::env::set_var("DECK_PORT", "not-a-port");
         let err = load().expect_err("bad port must fail");

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::{
     admin, admin_audit, auth_api, bots, export, files_api, hub::Hub, ldap, messages,
-    metrics::Metrics, notifications, oidc, pins, requests, scim, sessions::Sessions, sso,
+    metrics::Metrics, notifications, oidc, pins, push, requests, scim, sessions::Sessions, sso,
     static_srv, ws,
 };
 
@@ -36,6 +36,9 @@ pub struct AppState {
     /// independently enabled/disabled by config; the handlers 404 when
     /// theirs is off.
     pub sso: sso::SsoState,
+    /// C10a: Web Push (VAPID) state. `enabled == false` = the push
+    /// endpoints 503 and the fan-out is a no-op.
+    pub push: push::PushState,
 }
 
 /// JSON API error: `{"error": "<message>"}` with the given status.
@@ -168,6 +171,11 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
                 get(notifications::get_settings).put(notifications::put_settings),
             )
             .route("/me/password", post(admin::change_password))
+            // C10a: Web Push (VAPID) — the public key the browser
+            // subscribes with and the per-user subscription store.
+            // Subscription rows are private preferences: intentionally
+            // unaudited (see push.rs module docs).
+            .merge(push::routes())
             .route("/users", get(auth_api::list_users))
             // C8a: feature/bug request queue (the visible backlog board).
             // Reads are open to every member; PATCH is admin-only inside

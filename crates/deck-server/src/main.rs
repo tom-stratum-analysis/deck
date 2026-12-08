@@ -15,7 +15,8 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 
 use deck_server::{
-    app, bots, config, db, digest, envfile, hub, init, metrics, retention, sessions, sso, validate,
+    app, bots, config, db, digest, envfile, hub, init, metrics, push, retention, sessions, sso,
+    validate,
 };
 
 #[derive(Parser)]
@@ -35,6 +36,10 @@ enum Command {
     Serve,
     /// First-run setup wizard: interactively create the local deck.env
     Init,
+    /// C10a: generate a VAPID keypair for Web Push and PRINT it
+    /// (nothing is written to disk; see `push::vapid_gen` for the
+    /// key-type/format details)
+    VapidGen,
 }
 
 fn main() -> ExitCode {
@@ -42,6 +47,7 @@ fn main() -> ExitCode {
     match cli.command {
         None | Some(Command::Serve) => serve(),
         Some(Command::Init) => init::run(),
+        Some(Command::VapidGen) => push::vapid_gen(),
     }
 }
 
@@ -147,6 +153,22 @@ async fn serve() -> ExitCode {
         }
     );
 
+    // C10a: Web Push (VAPID). The private key is parsed ONCE here (a
+    // malformed value fails startup, not the first push) and only the
+    // derived PUBLIC key is ever served — never the private one.
+    let push = match push::PushState::from_config(&config.push) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if push.enabled {
+        println!("push: enabled (VAPID web push; subject set at boot)");
+    } else {
+        println!("push: disabled (no VAPID key)");
+    }
+
     // C7b: message retention sweep. Daily (first run 5 min after boot, then
     // every 24h) it deletes messages older than company_settings.retention_days
     // when that policy is set; NULL (the default) = keep forever, so the
@@ -189,6 +211,7 @@ async fn serve() -> ExitCode {
         files_dir: config.files_dir.clone(),
         max_upload_mb: config.max_upload_mb,
         sso,
+        push,
     };
 
     let addr = SocketAddr::new(config.host, config.port);

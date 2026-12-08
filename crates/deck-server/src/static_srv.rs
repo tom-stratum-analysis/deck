@@ -231,6 +231,8 @@ mod tests {
                     ldap: None,
                     scim_token: None,
                 },
+                // C10a: push disabled (no VAPID key) — healthz never touches it.
+                push: crate::push::PushState::disabled(),
             }
         }
 

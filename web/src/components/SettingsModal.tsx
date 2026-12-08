@@ -1,9 +1,32 @@
 import { useEffect, useState } from "react";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
+import { pushRegistration, pushSupported, syncPushSubscription } from "../push";
 import { CloseIcon } from "./icons";
 
 type OverrideChoice = "off" | "1h" | "4h" | "tomorrow";
+
+/** C10a: the push opt-in's UI state. */
+type PushUi =
+  | "checking"
+  | "unsupported"
+  | "disabled-server"
+  | "no-sw"
+  | "prompt"
+  | "subscribed"
+  | "denied"
+  | "error";
+
+const PUSH_TEXT: Record<PushUi, string> = {
+  checking: "Checking…",
+  unsupported: "Push notifications are not supported in this browser.",
+  "disabled-server": "Push is disabled on the server (no VAPID key configured).",
+  "no-sw": "Push unavailable here — the service worker could not be registered (https is required).",
+  prompt: "Off — notifications only arrive while the app is open.",
+  subscribed: "On — notifications arrive even when the app is closed.",
+  denied: "Blocked by the browser — re-allow notifications for this site in the address bar.",
+  error: "Could not check push support.",
+};
 
 /** Start of tomorrow in local time (epoch ms) — "DND until tomorrow". */
 function tomorrowStart(): number {
@@ -40,6 +63,11 @@ function overrideValue(c: OverrideChoice): number | null {
  * C6: personal settings modal — manual DND override (off / 1h / 4h / until
  * tomorrow), the daily DND schedule (blank = off), and the email digest
  * toggle. Saved with PUT /me/settings.
+ *
+ * C10a: a "Push notifications" opt-in. Web Push is the OUT-OF-BAND
+ * channel — machine.ts is deliberately untouched (no new WS envelope);
+ * push only reaches devices where no socket is open. The server is the
+ * source of truth for subscriptions: nothing is stored locally.
  */
 export function SettingsModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { api } = useAuth();
@@ -51,6 +79,8 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [pushStatus, setPushStatus] = useState<PushUi>("checking");
+  const [pushBusy, setPushBusy] = useState(false);
 
   // Load fresh settings each time the modal opens.
   useEffect(() => {
@@ -78,6 +108,103 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
       cancelled = true;
     };
   }, [open, api]);
+
+  // C10a: resolve the push opt-in's state whenever the modal opens:
+  // browser support → server support (GET /me/vapid-public-key; 503 =
+  // disabled) → permission → existing subscription.
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setPushStatus("checking");
+    setPushBusy(false);
+    if (!pushSupported()) {
+      setPushStatus("unsupported");
+      return;
+    }
+    void (async () => {
+      try {
+        await api.getVapidPublicKey();
+        if (cancelled) return;
+        const perm = Notification.permission;
+        if (perm === "denied") {
+          setPushStatus("denied");
+          return;
+        }
+        if (perm !== "granted") {
+          setPushStatus("prompt");
+          return;
+        }
+        // Granted: is there a registered service worker (insecure http
+        // origins never register one) and a live subscription?
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (cancelled) return;
+        if (!reg) {
+          setPushStatus("no-sw");
+          return;
+        }
+        const sub = await reg.pushManager.getSubscription();
+        if (!cancelled) setPushStatus(sub ? "subscribed" : "prompt");
+      } catch (e) {
+        if (cancelled) return;
+        if (e instanceof ApiError && e.status === 503) setPushStatus("disabled-server");
+        else setPushStatus("error");
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [open, api]);
+
+  // C10a: ask for permission, subscribe with the server's VAPID key, and
+  // store the subscription on the server (PUT). The app keeps no local
+  // copy — the server upsert is the recovery path when browsers rotate
+  // subscriptions.
+  const enablePush = async () => {
+    setPushBusy(true);
+    setError(null);
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== "granted") {
+        setPushStatus("denied");
+        return;
+      }
+      try {
+        await syncPushSubscription(api);
+      } catch (swErr) {
+        if (swErr instanceof ApiError) throw swErr;
+        // SW registration failed (e.g. insecure origin).
+        setPushStatus("no-sw");
+        return;
+      }
+      setPushStatus("subscribed");
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 503) setPushStatus("disabled-server");
+      else setError(e instanceof ApiError ? e.message : "Could not enable push notifications.");
+    } finally {
+      setPushBusy(false);
+    }
+  };
+
+  // C10a: unsubscribe locally and drop the server row. Permission
+  // itself is left granted (the browser owns that) — the user can
+  // re-enable in one click.
+  const disablePush = async () => {
+    setPushBusy(true);
+    setError(null);
+    try {
+      const reg = await pushRegistration();
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) {
+        await sub.unsubscribe();
+        await api.deletePushSubscription(sub.endpoint);
+      }
+      setPushStatus("prompt");
+    } catch (e) {
+      setError(e instanceof ApiError ? e.message : "Could not disable push notifications.");
+    } finally {
+      setPushBusy(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
@@ -200,6 +327,35 @@ export function SettingsModal({ open, onClose }: { open: boolean; onClose: () =>
                   className="h-4 w-4 accent-teal-500"
                 />
               </label>
+            </fieldset>
+
+            {/* C10a: Web Push opt-in — out-of-band channel, server is the
+                source of truth, nothing stored in this browser. */}
+            <fieldset>
+              <legend className={label}>Push notifications</legend>
+              <div className="flex items-center justify-between gap-3">
+                <span className="text-xs text-ink-500">{PUSH_TEXT[pushStatus]}</span>
+                {pushStatus === "prompt" && (
+                  <button
+                    type="button"
+                    onClick={() => void enablePush()}
+                    disabled={pushBusy}
+                    className="shrink-0 rounded-lg bg-brand-500 px-3 py-1.5 text-xs font-semibold text-shell-950 transition-colors hover:bg-brand-400 disabled:opacity-50"
+                  >
+                    {pushBusy ? "Working…" : "Enable"}
+                  </button>
+                )}
+                {pushStatus === "subscribed" && (
+                  <button
+                    type="button"
+                    onClick={() => void disablePush()}
+                    disabled={pushBusy}
+                    className="shrink-0 rounded-lg px-3 py-1.5 text-xs text-ink-500 transition-colors hover:bg-shell-750 disabled:opacity-50"
+                  >
+                    {pushBusy ? "Working…" : "Disable"}
+                  </button>
+                )}
+              </div>
             </fieldset>
 
             {error && <p className="text-xs text-danger-300">{error}</p>}

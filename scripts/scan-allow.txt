@@ -46,6 +46,11 @@ crates/deck-server/src/ldap.rs email
 # real identities.
 crates/deck-server/src/scim.rs email
 
+# push.rs unit-test fixtures + the vapid-gen printed suggestion: the
+# mailto:push@example.com placeholder only (example.com is reserved for
+# documentation, RFC 2606) — never a real contact address.
+crates/deck-server/src/push.rs email
+
 # AdminConsole invite form: example.com placeholder in the email input.
 web/src/components/AdminConsole.tsx email
 

@@ -75,6 +75,15 @@ impl AuditAction {
     pub const REQUEST_CREATED: Self = Self("request.created");
     /// C8a: an admin triaged a request (status / assignee / close).
     pub const REQUEST_TRIAGED: Self = Self("request.triaged");
+    // NOTE (C10a): there is deliberately NO `push.subscription_added`
+    // (or removed) action. A push subscription is a private per-user
+    // client preference — the actor is always the user themselves, and
+    // the stored payload is a device credential. Accumulating per-user
+    // device-credential churn in the append-only, admin-readable audit
+    // log would be a privacy regression for zero security value (the
+    // rows live in push_subscriptions, scoped to the owning user, and
+    // cascade-delete with the user). Same posture as pin/bookmark
+    // activity: recorded where it matters, not audited.
     /// C8b: an admin pinned a message in a channel.
     pub const MESSAGE_PINNED: Self = Self("message.pinned");
     /// C8b: an admin removed a channel pin.

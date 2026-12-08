@@ -396,6 +396,36 @@ export class Api {
     return this.request<UserSettings>("/me/settings", { method: "PUT", json: s });
   }
 
+  // ── C10a: Web Push (VAPID) ─────────────────────────────────────────────
+  // NOTE: these touch the out-of-band push channel only. The WebSocket
+  // client (machine.ts) is deliberately NOT involved — no new WS envelope
+  // exists; push reaches devices where no socket is open.
+
+  /** C10a: the VAPID public key (base64url) the browser subscribes with.
+   *  503 {error:'push disabled'} when the server has no VAPID key. */
+  async getVapidPublicKey(): Promise<{ public_key: string }> {
+    return this.request<{ public_key: string }>("/me/vapid-public-key");
+  }
+
+  /** C10a: store/rotate a push subscription (201; idempotent upsert — the
+   *  server is the source of truth, the app stores nothing locally). */
+  async putPushSubscription(sub: {
+    endpoint: string;
+    keys: { p256dh: string; auth: string };
+  }): Promise<void> {
+    await this.request("/me/push-subscription", { method: "PUT", json: sub });
+  }
+
+  /** C10a: drop a push subscription (204 when it existed; 200 when it was
+   *  already gone — both are success; the browser unsubscribe races the
+   *  server-side deletion, so callers must treat 2xx as done). */
+  async deletePushSubscription(endpoint: string): Promise<void> {
+    await this.requestVoid(
+      `/me/push-subscription?endpoint=${encodeURIComponent(endpoint)}`,
+      { method: "DELETE" },
+    );
+  }
+
   /** C6: the caller's effective level for a channel (default 'always'). */
   async getChannelNotify(channelId: string): Promise<NotifyLevel> {
     const v = await this.request<{ level: NotifyLevel }>(`/channels/${channelId}/notify`);

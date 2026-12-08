@@ -4639,3 +4639,268 @@ async fn c9_bot_api_and_reminders() {
         .unwrap();
     assert!(mine["revoked_at"].is_string(), "revoked_at set: {mine}");
 }
+
+// ── C10a: Web Push (VAPID) ─────────────────────────────────────────────────
+
+/// C10a: generate a VAPID keypair IN-PROCESS (jwt-simple's ES256 = P-256,
+/// the same crypto `web-push` signs with; jwt-simple is a regular
+/// dependency of deck-server, so the test uses the real boot path's
+/// parser). The private key is encoded exactly the way `deck vapid-gen`
+/// prints it — base64url WITHOUT padding of the raw 32-byte scalar — and
+/// the public key is the 65-byte uncompressed point, base64url.
+///
+/// The key is random per run and lives only in this test process —
+/// nothing is written to disk or committed (public-repo rule: never
+/// commit a real private key).
+fn gen_vapid() -> (String, String) {
+    use base64::Engine;
+    use jwt_simple::prelude::{ECDSAP256PublicKeyLike, ES256KeyPair};
+
+    let b64 = base64::engine::GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        base64::engine::GeneralPurposeConfig::new().with_encode_padding(false),
+    );
+    let pair = ES256KeyPair::generate();
+    let private = b64.encode(pair.to_bytes());
+    let public = b64.encode(pair.public_key().public_key().to_bytes_uncompressed());
+    (private, public)
+}
+
+/// Count a user's push_subscriptions rows straight from Postgres (the
+/// server's upsert/delete behaviour is asserted against the DB, not just
+/// the HTTP status).
+async fn sub_count(pg: &str, user_id: &str) -> i64 {
+    let pool = sqlx::postgres::PgPool::connect(pg)
+        .await
+        .expect("test: direct pool for row counts");
+    sqlx::query_scalar("SELECT count(*)::int8 FROM push_subscriptions WHERE user_id = $1")
+        .bind(user_id)
+        .fetch_one(&pool)
+        .await
+        .expect("test: count query")
+}
+
+/// Full subscription lifecycle with push ENABLED: public-key match,
+/// 201-upsert, idempotent duplicate, https-only validation, 204 delete,
+/// idempotent second delete, per-user isolation.
+///
+/// NOTE: end-to-end delivery to a REAL push service (Firefox/Mozilla or
+/// Google's wpush endpoints) is NOT exercised in CI — it needs a live
+/// push service and a real browser subscription. What IS covered here:
+/// the REST contract + row management; the error classifier and payload
+/// builder are unit-tested in `push.rs`.
+#[tokio::test]
+async fn push_subscription_lifecycle() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let (vapid_private, vapid_public) = gen_vapid();
+    // example.com is the public-repo-safe placeholder domain.
+    let extra_env = vec![
+        ("DECK_VAPID_PRIVATE_KEY", vapid_private.as_str()),
+        ("DECK_VAPID_SUBJECT", "mailto:push@example.com"),
+    ];
+    let server = match Server::spawn_with_env(&pg, &extra_env).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (access, _refresh, user) = register(
+        &client,
+        &base,
+        // Unique per run (tests share one database) + example.com keeps
+        // the file public-repo clean.
+        &format!("push-{}@example.com", Uuid::new_v4()),
+        "password1234",
+    )
+    .await
+    .unwrap();
+    let user_id = user["id"].as_str().unwrap().to_string();
+
+    // 1. GET /me/vapid-public-key matches the in-process-generated key.
+    let pk: serde_json::Value = client
+        .get(format!("{base}/me/vapid-public-key"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        pk["public_key"].as_str().unwrap(),
+        vapid_public,
+        "served key must be the derived public key"
+    );
+
+    // 2. PUT a subscription -> 201 + one row.
+    let endpoint = "https://push.example.com/wpush/v2/test-1";
+    let sub_body = serde_json::json!({
+        "endpoint": endpoint,
+        "keys": {
+            "p256dh": "BMbCWXx3M51zmDwp2tnVhRjLpZgGZueU3rT_9UvO",
+            "auth": "aW50ZWdycmF0aW9uLXRlc3Q="
+        }
+    });
+    let resp = client
+        .put(format!("{base}/me/push-subscription"))
+        .bearer_auth(&access)
+        .header("User-Agent", "deck-push-it")
+        .json(&sub_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "first PUT is 201");
+    assert_eq!(sub_count(&pg, &user_id).await, 1);
+
+    // 3. Duplicate PUT -> 201 again, STILL one row (upsert-on-rotate).
+    let resp = client
+        .put(format!("{base}/me/push-subscription"))
+        .bearer_auth(&access)
+        .json(&sub_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201, "re-PUT is 201");
+    assert_eq!(
+        sub_count(&pg, &user_id).await,
+        1,
+        "upsert: no duplicate row"
+    );
+
+    // 4. http:// endpoint -> 400 (Web Push endpoints are always https).
+    let bad = serde_json::json!({
+        "endpoint": "http://push.example.com/wpush/v2/test-2",
+        "keys": { "p256dh": "BMbCWXx3M51zmDwp2tnVhRjLpZgGZueU3rT_9UvO", "auth": "aW50ZWdycmF0aW9uLXRlc3Q=" }
+    });
+    let resp = client
+        .put(format!("{base}/me/push-subscription"))
+        .bearer_auth(&access)
+        .json(&bad)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400, "http endpoint rejected");
+    assert_eq!(sub_count(&pg, &user_id).await, 1, "rejected row not stored");
+
+    // 5. DELETE -> 204 + row gone.
+    let resp = client
+        .delete(format!("{base}/me/push-subscription?endpoint={endpoint}"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 204, "DELETE of a present row is 204");
+    assert_eq!(sub_count(&pg, &user_id).await, 0);
+
+    // 6. Second DELETE -> 200 (documented idempotent no-op: the browser
+    //    unsubscribe races the server-side 404/410 deletion, so the
+    //    client must treat "already gone" as success).
+    let resp = client
+        .delete(format!("{base}/me/push-subscription?endpoint={endpoint}"))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        200,
+        "second DELETE is the documented 200 no-op"
+    );
+
+    // 7. A second user is unaffected by user one's delete.
+    let (access2, _r2, user2) = register(&client, &base, "push-two@example.com", "password1234")
+        .await
+        .unwrap();
+    let endpoint2 = "https://push.example.com/wpush/v2/test-2";
+    let sub_body2 = serde_json::json!({
+        "endpoint": endpoint2,
+        "keys": { "p256dh": "BMbCWXx3M51zmDwp2tnVhRjLpZgGZueU3rT_9UvO", "auth": "aW50ZWdycmF0aW9uLXRlc3Q=" }
+    });
+    let resp = client
+        .put(format!("{base}/me/push-subscription"))
+        .bearer_auth(&access2)
+        .json(&sub_body2)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+    // User 1's DELETE must not have touched user 2's row — and user 2
+    // deleting their OWN row leaves user 2 at zero.
+    let user2_id = user2["id"].as_str().unwrap().to_string();
+    assert_eq!(sub_count(&pg, &user2_id).await, 1);
+    let resp = client
+        .delete(format!("{base}/me/push-subscription?endpoint={endpoint}"))
+        .bearer_auth(&access) // user 1 deleting AGAIN (already gone)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sub_count(&pg, &user2_id).await, 1, "other users unaffected");
+}
+
+/// Disabled mode: with NO VAPID key configured, all three push endpoints
+/// return 503 {error:'push disabled'} (the UI uses this to hide the
+/// opt-in) and nothing is stored.
+#[tokio::test]
+async fn push_disabled_mode() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    let (access, _refresh, user) = register(&client, &base, "push-off@example.com", "password1234")
+        .await
+        .unwrap();
+
+    for (method, url, label) in [
+        (
+            reqwest::Method::GET,
+            format!("{base}/me/vapid-public-key"),
+            "GET /me/vapid-public-key",
+        ),
+        (
+            reqwest::Method::DELETE,
+            format!("{base}/me/push-subscription?endpoint=https://push.example.com/x"),
+            "DELETE /me/push-subscription",
+        ),
+    ] {
+        let resp = client
+            .request(method, url)
+            .bearer_auth(&access)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 503, "{label} is 503 when push is disabled");
+        let v: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(v["error"].as_str().unwrap(), "push disabled");
+    }
+    // PUT too (it needs a body, so it can't share the loop).
+    let resp = client
+        .put(format!("{base}/me/push-subscription"))
+        .bearer_auth(&access)
+        .json(&serde_json::json!({
+            "endpoint": "https://push.example.com/x",
+            "keys": { "p256dh": "BMbCWXx3M51zmDwp2tnVhRjLpZgGZueU3rT_9UvO", "auth": "aW50ZWdycmF0aW9uLXRlc3Q=" }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 503, "PUT is 503 when push is disabled");
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"].as_str().unwrap(), "push disabled");
+    assert_eq!(
+        sub_count(&pg, user["id"].as_str().unwrap()).await,
+        0,
+        "disabled mode stores nothing"
+    );
+}

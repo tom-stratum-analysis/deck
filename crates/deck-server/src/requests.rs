@@ -164,10 +164,13 @@ type DndSettings = Option<(Option<DateTime<Utc>>, Option<String>, Option<String>
 /// Notify the requester about a request change — the C6 machinery, reused
 /// exactly: one `notifications` row (kind 'request_update') and one
 /// user-lane WS envelope. DND suppresses BOTH (same rule as mentions).
+/// C10a adds the third, out-of-band channel: a Web Push fan-out spawned
+/// after the row inserts (push is strictly best-effort, like the rest).
 /// Best effort: a failure here must not fail the create/triage itself.
 async fn notify_request_update(
     pool: &PgPool,
     hub: &Hub,
+    push: &crate::push::PushState,
     user_id: Uuid,
     request_id: &str,
     status: &str,
@@ -248,6 +251,23 @@ async fn notify_request_update(
                 }),
             };
             hub.publish_user(user_id, env);
+            // C10a: Web Push for the request-update notification too —
+            // out-of-band, best effort, same rationale as message
+            // mentions (push.rs). The deep link focuses the board on
+            // this request.
+            crate::push::spawn_push(
+                pool.clone(),
+                push.clone(),
+                crate::push::PushEvent {
+                    user_id,
+                    notification_id: notif_id,
+                    channel_id,
+                    seq: 0, // request updates carry no channel seq
+                    request_id: Some(request_id.to_string()),
+                    title: "Your request was updated".to_string(),
+                    body: format!("status: {status}"),
+                },
+            );
         }
         None => {
             eprintln!("request notify: feature-requests channel missing");
@@ -333,7 +353,15 @@ pub async fn create_request(
     .await;
 
     // The requester is told their request landed (bell + live event).
-    notify_request_update(&state.pool, &state.hub, user_id, &id, "pending").await;
+    notify_request_update(
+        &state.pool,
+        &state.hub,
+        &state.push,
+        user_id,
+        &id,
+        "pending",
+    )
+    .await;
 
     let row: RequestRow = sqlx::query_as(REQUEST_SELECT_ONE)
         .bind(user_id) // $1: viewer = creator
@@ -610,7 +638,15 @@ pub async fn triage_request(
         .fetch_one(&state.pool)
         .await?
     {
-        notify_request_update(&state.pool, &state.hub, req_id, &id, &req.status).await;
+        notify_request_update(
+            &state.pool,
+            &state.hub,
+            &state.push,
+            req_id,
+            &id,
+            &req.status,
+        )
+        .await;
     }
 
     let Some(row) = sqlx::query_as(REQUEST_SELECT_ONE)

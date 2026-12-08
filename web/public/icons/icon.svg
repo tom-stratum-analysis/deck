@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- Deck PWA icon (C10a).
+       A monochrome "D" mark in the brand color on the shell-950 ground.
+       The mark sits inside the central ~80% safe zone (x 148..404,
+       y 112..400 on the 512 grid), so it survives maskable cropping.
+       SVG only: Chromium accepts SVG manifest icons; a raster fallback
+       (192/512 png) can be generated later if another platform needs it. -->
+  <rect width="512" height="512" rx="96" fill="#070b14"/>
+  <path
+    fill="#2dd4bf"
+    fill-rule="evenodd"
+    d="M148 112 v288 h112 a144 144 0 0 0 0 -288 z
+       M212 176 v160 h48 a80 80 0 0 0 0 -160 z"/>
+</svg>

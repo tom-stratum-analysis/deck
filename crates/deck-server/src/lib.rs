@@ -29,6 +29,7 @@ pub mod metrics;
 pub mod notifications;
 pub mod oidc;
 pub mod pins;
+pub mod push;
 pub mod requests;
 pub mod retention;
 pub mod scim;
