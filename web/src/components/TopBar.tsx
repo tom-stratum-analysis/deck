@@ -20,6 +20,8 @@ export function TopBar({
   onOpenSettings,
   onLeft,
   huddleEnabled,
+  onOpenPalette,
+  onHuddleToggle,
 }: {
   channel: Channel;
   wsPhase: WsPhase;
@@ -34,6 +36,11 @@ export function TopBar({
   /** C11: voice huddles configured on the server (boot probe) — the mic
    * button is hidden entirely when false. */
   huddleEnabled: boolean;
+  /** C12a: open the command palette (the 'Ctrl K' chip + its click target). */
+  onOpenPalette: () => void;
+  /** C12a: report huddle modal open/close to the Shell, so the global key
+   * handler knows an overlay owns the keyboard. */
+  onHuddleToggle?: (open: boolean) => void;
 }) {
   const { api } = useAuth();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -198,6 +205,17 @@ export function TopBar({
         )}
       </div>
       <div className="ml-auto flex shrink-0 items-center gap-2.5">
+        {/* C12a: command-palette hint chip — desktop only (hidden below the
+         * md breakpoint, 768px); also a click target. */}
+        <button
+          type="button"
+          onClick={onOpenPalette}
+          title="Command palette"
+          className="hidden items-center gap-1 rounded-md border border-shell-600/50 bg-shell-800 px-2 py-1 transition-colors hover:border-shell-500 md:flex"
+        >
+          <span className="text-[10px] font-medium text-ink-700">Ctrl</span>
+          <span className="text-[10px] font-semibold text-ink-300">K</span>
+        </button>
         <span
           className={`flex shrink-0 items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10px] font-medium tracking-wide ${
             live
@@ -233,7 +251,10 @@ export function TopBar({
         {huddleEnabled && (
           <button
             type="button"
-            onClick={() => setHuddleOpen(true)}
+            onClick={() => {
+              setHuddleOpen(true);
+              onHuddleToggle?.(true);
+            }}
             title={huddleOpen ? "Huddle in progress" : "Start a voice huddle (audio only)"}
             className={`rounded-md p-2 transition-colors ${
               huddleOpen
@@ -260,7 +281,10 @@ export function TopBar({
           key={channel.id}
           channelId={channel.id}
           channelName={channel.name}
-          onClose={() => setHuddleOpen(false)}
+          onClose={() => {
+            setHuddleOpen(false);
+            onHuddleToggle?.(false);
+          }}
         />
       )}
     </header>

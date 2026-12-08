@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from "react";
 import type { FileAttachment, Message } from "../types";
 import { useAuth } from "../auth";
 import { formatBytes, formatTime } from "../util";
@@ -30,6 +31,10 @@ export function MessageRow({
   onPin,
   // C9: bot identity (BOT chip next to the name, slate avatar).
   isBot = false,
+  // C12a: keyboard navigation — this row is the active highlight.
+  active = false,
+  // C12a: message arrival — this row is newer than the view's initial load.
+  isNew = false,
 }: {
   message: Message;
   authorName: string;
@@ -53,11 +58,43 @@ export function MessageRow({
   onPin?: (m: Message) => void;
   /** C9: the author is a bot identity. */
   isBot?: boolean;
+  /** C12a: keyboard message-navigation highlight (subtle outline). */
+  active?: boolean;
+  /** C12a: arrived after the view's initial load (play the arrival anim). */
+  isNew?: boolean;
 }) {
   const reactions = message.reactions ?? [];
   const isRoot = message.thread_root_id === null;
   const files = message.files ?? [];
   const { getAccessToken } = useAuth();
+
+  // C12a: reaction pop — a pill whose count GREW since this row last
+  // rendered (self-optimistic or someone else's WS event) scales 1.15->1
+  // once (150 ms). The just-grown set is remembered for one animation
+  // cycle, then cleared. First render has nothing to compare against, so
+  // the initial page of rows never pops; removals don't pop.
+  const [popped, setPopped] = useState<ReadonlySet<string>>(new Set());
+  const prevReactionsRef = useRef<Map<string, number> | null>(null);
+  useEffect(() => {
+    const prev = prevReactionsRef.current;
+    prevReactionsRef.current = new Map(reactions.map((r) => [r.emoji, r.count] as [string, number]));
+    if (prev === null) return;
+    const grew: string[] = [];
+    for (const r of reactions) {
+      const before = prev.get(r.emoji);
+      if (before === undefined || r.count > before) grew.push(r.emoji);
+    }
+    if (grew.length === 0) return;
+    setPopped((s) => new Set([...s, ...grew]));
+    const t = window.setTimeout(() => {
+      setPopped((s) => {
+        const next = new Set(s);
+        for (const e of grew) next.delete(e);
+        return next;
+      });
+    }, 200);
+    return () => window.clearTimeout(t);
+  }, [reactions]);
 
   // C5: media URLs carry the session token as a query param (the same
   // credential the WS client sends — <img>/<a> tags cannot attach an
@@ -92,7 +129,11 @@ export function MessageRow({
   }
 
   return (
-    <div className="group relative flex gap-3 px-4 py-1.5 transition-colors hover:bg-shell-850/70">
+    <div
+      className={`group relative flex gap-3 px-4 py-1.5 transition-colors hover:bg-shell-850/70 ${
+        active ? "deck-row-active" : ""
+      } ${isNew ? "deck-msg-new" : ""}`}
+    >
       <Avatar id={message.user_id} name={authorName} isBot={isBot} />
       <div className="min-w-0 flex-1 pt-0.5">
         <div className="flex items-baseline gap-2">
@@ -182,7 +223,7 @@ export function MessageRow({
                     mine
                       ? "border-brand-400/60 bg-brand-900/50 text-brand-300"
                       : "border-shell-600/60 bg-shell-800 text-ink-500 hover:border-ink-700 hover:text-ink-300"
-                  }`}
+                  } ${popped.has(r.emoji) ? "deck-pop" : ""}`}
                 >
                   <span className="text-[13px] leading-none">{r.emoji}</span>
                   <span className="text-[11px] tabular-nums">{r.count}</span>

@@ -286,6 +286,39 @@ export function DownloadIcon({ className }: IconProps) {
   );
 }
 
+/** C12a: magnifying glass (command palette search). */
+export function SearchIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <circle cx="9" cy="9" r="5.5" />
+      <path d="m13.2 13.2 3.8 3.8" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/** C12a: crescent moon (do-not-disturb). */
+export function MoonIcon({ className }: IconProps) {
+  return (
+    <svg
+      viewBox="0 0 20 20"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.7"
+      className={className}
+      aria-hidden="true"
+    >
+      <path d="M16.5 12.2A7 7 0 0 1 7.8 3.5a7 7 0 1 0 8.7 8.7Z" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
 /** C11: microphone (voice huddles). */
 export function MicIcon({ className }: IconProps) {
   return (

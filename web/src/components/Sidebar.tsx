@@ -6,7 +6,11 @@ import { BookmarkIcon, LightbulbIcon, LogoMark, LogoutIcon, ShieldIcon } from ".
 /** C6/C8a/C8b: the main panes the Sidebar can switch to. */
 export type MainView = "channels" | "admin" | "requests" | "saved";
 
-function sortChannels(channels: Channel[]): Channel[] {
+/** C12a: exported so the global Alt+1..9 handler (Shell) indexes the SAME
+ * ordered list the sidebar renders. 'general' pinned first, other
+ * company-wide channels next, then team channels — alphabetical within
+ * each group. */
+export function sortChannels(channels: Channel[]): Channel[] {
   // 'general' pinned first, other company-wide channels next, then team
   // channels — alphabetical within each group.
   const rank = (c: Channel) => (c.name === "general" ? 0 : c.team_id === null ? 1 : 2);

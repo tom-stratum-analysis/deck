@@ -28,6 +28,8 @@ export function ThreadPane({
   onToggleReaction,
   // C9: bot identities (BOT badge on root/reply rows).
   botIds,
+  // C12a: the pane is animating out (150 ms) before it unmounts.
+  closing = false,
 }: {
   channel: Channel;
   /** The thread root (already in the parent's message list). */
@@ -45,6 +47,8 @@ export function ThreadPane({
   onToggleReaction: (m: Message, emoji: string) => void;
   /** C9: user ids flagged is_bot in the directory. */
   botIds?: ReadonlySet<string>;
+  /** C12a: true while the pane plays its close animation (unmount follows). */
+  closing?: boolean;
 }) {
   const { api, user } = useAuth();
   const rootName = names.get(root.user_id) ?? "Unknown";
@@ -53,7 +57,14 @@ export function ThreadPane({
   const isBot = (id: string) => botIds?.has(id) ?? false;
 
   return (
-    <aside className="flex w-[420px] shrink-0 flex-col border-l border-shell-600/30 bg-shell-850">
+    // C12a: the pane animates in on mount and out on close (width + opacity,
+    // 150 ms — see index.css). overflow-hidden keeps the width animation
+    // from clipping content mid-expand.
+    <aside
+      className={`flex w-[420px] shrink-0 flex-col overflow-hidden border-l border-shell-600/30 bg-shell-850 ${
+        closing ? "deck-thread-out" : "deck-thread-in"
+      }`}
+    >
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-shell-600/30 px-3">
         <h2 className="min-w-0 flex-1 truncate text-[13px] font-semibold tracking-wide text-ink-100">
           Thread

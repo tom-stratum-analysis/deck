@@ -66,3 +66,80 @@ body {
 ::selection {
   background: color-mix(in srgb, var(--color-brand-500) 40%, transparent);
 }
+
+/*
+ * C12a: animation pass — CSS-only. Every rule below is scoped to a deck-*
+ * hook class (never a layout class) so it cannot leak into structure, and
+ * every duration is short (120–200 ms) and eased.
+ *
+ * Hooks and their owners:
+ *   deck-msg-new       ChannelView  – rows newer than the initial page load
+ *   deck-pop           MessageRow   – reaction pills whose count grew
+ *   deck-fade-in       Shell        – main content on view switch (keyed)
+ *   deck-backdrop      palette/help – overlay backdrops (fade in)
+ *   deck-panel-in      palette/help – the dialog panels (fade + rise)
+ *   deck-thread-in/out ThreadPane   – thread pane mount/unmount
+ *   deck-row-active    MessageRow   – keyboard highlight (static outline)
+ */
+@keyframes deck-msg-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
+}
+.deck-msg-new { animation: deck-msg-in 200ms ease-out both; }
+
+@keyframes deck-pop-anim {
+  from { transform: scale(1.15); }
+  to { transform: scale(1); }
+}
+.deck-pop { animation: deck-pop-anim 150ms ease-out; }
+
+@keyframes deck-fade-anim {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+.deck-fade-in { animation: deck-fade-anim 120ms ease-out both; }
+
+.deck-backdrop { animation: deck-fade-anim 120ms ease-out both; }
+
+@keyframes deck-panel-anim {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+.deck-panel-in { animation: deck-panel-anim 150ms ease-out both; }
+
+@keyframes deck-thread-in-anim {
+  /* Mirrors the pane's w-[420px]: it expands in from zero width. */
+  from { width: 0; opacity: 0; }
+  to { width: 420px; opacity: 1; }
+}
+.deck-thread-in { animation: deck-thread-in-anim 150ms ease-out both; }
+
+@keyframes deck-thread-out-anim {
+  from { width: 420px; opacity: 1; }
+  to { width: 0; opacity: 0; }
+}
+.deck-thread-out { animation: deck-thread-out-anim 150ms ease-in forwards; }
+
+/* C12a: keyboard message-navigation highlight — a subtle brand outline.
+   Static (not an animation); the token keeps it on-theme. */
+.deck-row-active {
+  outline: 1px solid color-mix(in srgb, var(--color-brand-400) 45%, transparent);
+  outline-offset: -1px;
+  border-radius: 6px;
+}
+
+/* C12a: respect the OS "reduce motion" preference — zero every deck
+   animation's duration in ONE block (deliberate: the end state is reached
+   instantly, so layout is unaffected and nothing is hidden). */
+@media (prefers-reduced-motion: reduce) {
+  .deck-msg-new,
+  .deck-pop,
+  .deck-fade-in,
+  .deck-backdrop,
+  .deck-panel-in,
+  .deck-thread-in,
+  .deck-thread-out {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+  }
+}

@@ -94,6 +94,10 @@ export function ChannelView({
   focusRequest,
   // C9: bot identities (BOT badge + slate avatar on their messages).
   botIds,
+  // C12a: keyboard message navigation (the Shell owns the global keys).
+  activeIndex,
+  onNavChange,
+  threadRequest,
 }: {
   channel: Channel;
   /** user_id -> display_name (session-level directory). */
@@ -111,6 +115,13 @@ export function ChannelView({
   focusRequest?: { messageId: string; nonce: number } | null;
   /** C9: user ids flagged is_bot in the directory. */
   botIds?: ReadonlySet<string>;
+  /** C12a: index (oldest-first) of the keyboard-highlighted row, or null. */
+  activeIndex?: number | null;
+  /** C12a: report the loaded window size + highlighted message up, so the
+   * Shell's Enter/p/b actions can act on the right message. */
+  onNavChange?: (nav: { count: number; active: Message | null }) => void;
+  /** C12a: "open this message's thread" from the keyboard; nonce re-triggers. */
+  threadRequest?: { messageId: string; nonce: number } | null;
 }) {
   const { api, user } = useAuth();
   const isBot = (id: string) => botIds?.has(id) ?? false;
@@ -124,6 +135,8 @@ export function ChannelView({
   const [reloadNonce, setReloadNonce] = useState(0);
   // C4: the open thread pane (null = closed); replies are live-merged here.
   const [thread, setThread] = useState<ThreadState | null>(null);
+  // C12a: the pane is playing its exit animation (150 ms) before unmount.
+  const [threadClosing, setThreadClosing] = useState(false);
   // C8b: channel pins (strip above the list) + the collapsed state of it.
   const [pins, setPins] = useState<ChannelPin[]>([]);
   const [pinsOpen, setPinsOpen] = useState(true);
@@ -133,6 +146,11 @@ export function ChannelView({
   const attachments = useAttachments();
   const [dropActive, setDropActive] = useState(false);
   const oldestRef = useRef(0);
+  /** C12a: newest seq at initial load — rows newer than this (and temp
+   * rows, seq < 0) get the arrival animation; the initial page never does. */
+  const initialNewestRef = useRef<number | null>(null);
+  /** C12a: pending unmount of the closing thread pane. */
+  const threadCloseTimerRef = useRef<number | null>(null);
   const olderGuard = useRef(false);
   /** C4: per-root reply count last seen (drives the unread-in-thread dot). */
   const threadSeenRef = useRef<Map<string, number>>(new Map());
@@ -158,10 +176,15 @@ export function ChannelView({
     setMessages([]);
     setHasMore(false);
     oldestRef.current = 0;
+    initialNewestRef.current = null;
     (async () => {
       try {
         const page = await api.messages(channel.id, { before: SEQ_MAX, limit: PAGE_SIZE });
         if (cancelled) return;
+        // C12a: remember the newest seq BEFORE the render lands, so the
+        // initial page renders as "not new" (no arrival animation).
+        initialNewestRef.current =
+          page.messages.length > 0 ? page.messages[page.messages.length - 1].seq : 0;
         setMessages(page.messages);
         setHasMore(page.next_before !== null);
         if (page.messages.length > 0) {
@@ -339,6 +362,29 @@ export function ChannelView({
     if (focusRequest) setFocusTarget(focusRequest.messageId);
   }, [focusRequest]);
 
+  // C12a: report the keyboard-navigation snapshot up to the Shell (window
+  // size + highlighted message) so Enter/p/b act without the Shell keeping
+  // a second copy of the message list.
+  useEffect(() => {
+    onNavChange?.({
+      count: messages.length,
+      active: activeIndex != null ? (messages[activeIndex] ?? null) : null,
+    });
+  }, [messages, activeIndex, onNavChange]);
+
+  // C12a: keep the highlighted row on screen — scrollToIndex ONLY when the
+  // new index has left the rendered range (Virtuoso reports it via
+  // rangeChanged); 'auto' so a keyboard step never smooth-scrolls.
+  const rangeRef = useRef<{ start: number; end: number } | null>(null);
+  useEffect(() => {
+    if (activeIndex == null) return;
+    const r = rangeRef.current;
+    if (!r) return;
+    if (activeIndex < r.start || activeIndex > r.end) {
+      listRef.current?.scrollToIndex({ index: activeIndex, align: "center", behavior: "auto" });
+    }
+  }, [activeIndex]);
+
   // C6: jump to the focused message — page backwards (bounded) until it is
   // inside the loaded window, then smooth-scroll to it.
   useEffect(() => {
@@ -418,6 +464,13 @@ export function ChannelView({
   const openThread = useCallback(
     async (root: Message) => {
       const rootId = root.id;
+      // C12a: supersede a pending close (a fast open/close flicker must not
+      // let the old timer kill the freshly opened pane).
+      if (threadCloseTimerRef.current !== null) {
+        window.clearTimeout(threadCloseTimerRef.current);
+        threadCloseTimerRef.current = null;
+      }
+      setThreadClosing(false);
       threadSeenRef.current.set(rootId, root.thread_reply_count);
       threadOpenRef.current = rootId;
       setThread({ rootId, replies: [], loading: true, error: null });
@@ -447,10 +500,33 @@ export function ChannelView({
     [api, channel.id],
   );
 
+  // C12a: keyboard "Enter on the highlighted message" opens its thread
+  // (every main-list message is a root — replies live only in the pane).
+  useEffect(() => {
+    if (!threadRequest) return;
+    const m = messagesRef.current.find((x) => x.id === threadRequest.messageId);
+    if (m) void openThread(m);
+  }, [threadRequest, openThread]);
+
   const closeThread = useCallback(() => {
     threadOpenRef.current = null;
-    setThread(null);
+    // C12a: animate the pane out (150 ms width/opacity), then unmount.
+    setThreadClosing(true);
+    if (threadCloseTimerRef.current !== null) window.clearTimeout(threadCloseTimerRef.current);
+    threadCloseTimerRef.current = window.setTimeout(() => {
+      threadCloseTimerRef.current = null;
+      setThreadClosing(false);
+      setThread(null);
+    }, 160);
   }, []);
+
+  // C12a: clear the pending pane unmount if this component unmounts first.
+  useEffect(
+    () => () => {
+      if (threadCloseTimerRef.current !== null) window.clearTimeout(threadCloseTimerRef.current);
+    },
+    [],
+  );
 
   // C4: reply inside the open thread — same optimistic send path as the
   // channel, just with a thread_root_id on the POST.
@@ -717,7 +793,7 @@ export function ChannelView({
               style={{ height: "100%" }}
               data={messages}
               computeItemKey={(_, m) => m.id}
-              itemContent={(_, m) => (
+              itemContent={(i, m) => (
                 <MessageRow
                   message={m}
                   authorName={names.get(m.user_id) ?? "Unknown"}
@@ -737,9 +813,21 @@ export function ChannelView({
                   onPin={pinMessage}
                   // C9: bot badge (bots post as ordinary channel messages).
                   isBot={isBot(m.user_id)}
+                  // C12a: keyboard highlight + arrival animation (rows newer
+                  // than the initial page, plus optimistic temp rows).
+                  active={i === (activeIndex ?? -1)}
+                  isNew={
+                    m.seq < 0 ||
+                    (initialNewestRef.current !== null && m.seq > initialNewestRef.current)
+                  }
                 />
               )}
               initialTopMostItemIndex={Math.max(0, messages.length - 1)}
+              // C12a: track the rendered range so keyboard navigation only
+              // scrolls when the highlighted row has left the viewport.
+              rangeChanged={(r) => {
+                rangeRef.current = { start: r.startIndex, end: r.endIndex };
+              }}
               atBottomStateChange={setAtBottom}
               atBottomThreshold={8}
               followOutput={atBottom ? "auto" : false}
@@ -779,6 +867,8 @@ export function ChannelView({
           onToggleReaction={toggleReaction}
           // C9: bot badge inside threads too.
           botIds={botIds}
+          // C12a: the exit animation plays before this pane unmounts.
+          closing={threadClosing}
         />
       )}
     </div>

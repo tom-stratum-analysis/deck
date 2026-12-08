@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
 import type { DirectoryUser, RequestItem, RequestKind, RequestStatus } from "../types";
@@ -238,10 +238,13 @@ function Composer({
   onSubmit,
   busy,
   error,
+  // C12a: the board focuses this input when the palette asks for it.
+  titleRef,
 }: {
   onSubmit: (title: string, body: string, kind: RequestKind) => void;
   busy: boolean;
   error: string;
+  titleRef?: React.RefObject<HTMLInputElement | null>;
 }) {
   const [title, setTitle] = useState("");
   const [body, setBody] = useState("");
@@ -250,6 +253,7 @@ function Composer({
     <div className="rounded-lg border border-shell-600/40 bg-shell-850 p-3">
       <div className="flex flex-wrap items-center gap-2">
         <input
+          ref={titleRef}
           type="text"
           value={title}
           maxLength={MAX_TITLE}
@@ -305,6 +309,7 @@ export function RequestsBoard({
   focusId,
   onFocusConsumed,
   refreshKey,
+  focusComposer,
 }: {
   /** C8a: bell deep link — scroll to + highlight this card once. */
   focusId: string | null;
@@ -312,6 +317,9 @@ export function RequestsBoard({
   onFocusConsumed: () => void;
   /** C8a: bumped by the Shell on every `request_update` WS frame -> refetch. */
   refreshKey: number;
+  /** C12a: palette "New feature request" nonce — opens the composer and
+   * focuses its title input (0 = initial mount, not a real request). */
+  focusComposer: number;
 }) {
   const { user, api } = useAuth();
   const isAdmin = user?.role === "admin";
@@ -326,6 +334,8 @@ export function RequestsBoard({
   const [cardError, setCardError] = useState<Record<string, string>>({});
   // Assignee options (admin only) — the company directory.
   const [users, setUsers] = useState<DirectoryUser[]>([]);
+  // C12a: the composer's title input (the palette focuses it on request).
+  const composerTitleRef = useRef<HTMLInputElement | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -362,6 +372,16 @@ export function RequestsBoard({
       cancelled = true;
     };
   }, [isAdmin, api]);
+
+  // C12a: the palette's "New feature request" — expand the composer and
+  // focus the title input. A zero beat lets the input mount first (the
+  // composer is collapsed until this runs); the nonce re-triggers repeats.
+  useEffect(() => {
+    if (!focusComposer || focusComposer <= 0) return;
+    setComposerOpen(true);
+    const t = window.setTimeout(() => composerTitleRef.current?.focus(), 0);
+    return () => window.clearTimeout(t);
+  }, [focusComposer]);
 
   // Bell deep link: scroll the card into view + highlight it briefly.
   useEffect(() => {
@@ -521,7 +541,12 @@ export function RequestsBoard({
        * form is one click away). */}
       <div className="shrink-0 px-4 pt-3">
         {composerOpen ? (
-          <Composer onSubmit={(t, b, k) => void onSubmit(t, b, k)} busy={composerBusy} error={composerError} />
+          <Composer
+            onSubmit={(t, b, k) => void onSubmit(t, b, k)}
+            busy={composerBusy}
+            error={composerError}
+            titleRef={composerTitleRef}
+          />
         ) : (
           <button
             type="button"

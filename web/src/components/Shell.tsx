@@ -4,6 +4,7 @@ import { useAuth } from "../auth";
 import type {
   Channel,
   DirectoryUser,
+  Message,
   NotificationBody,
   NotificationItem,
   PresenceBody,
@@ -11,14 +12,17 @@ import type {
   WsFrame,
 } from "../types";
 import { DeckSocket, type WsPhase } from "../ws/client";
+import { G_IDLE, shouldHandleKeydown, stepGSequence, type GSequenceState } from "../keyboard";
 import { emitUnread } from "../desktop-bridge";
 import { AdminConsole } from "./AdminConsole";
 import { ChannelView } from "./ChannelView";
+import { CommandPalette } from "./CommandPalette";
+import { KeyboardHelp } from "./KeyboardHelp";
 import { NotificationBell } from "./NotificationBell";
 import { RequestsBoard } from "./RequestsBoard";
 import { SavedList } from "./SavedList";
 import { SettingsModal } from "./SettingsModal";
-import { Sidebar, type MainView } from "./Sidebar";
+import { Sidebar, sortChannels, type MainView } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import { BookmarkIcon, GearIcon, LightbulbIcon } from "./icons";
 
@@ -72,6 +76,24 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
   const [settingsOpen, setSettingsOpen] = useState(false);
   // C6: jump-to-message for the already-open channel (no-remount clicks).
   const [focusRequest, setFocusRequest] = useState<{ messageId: string; nonce: number } | null>(null);
+  // C12a: overlays that own the keyboard while open — the global keydown
+  // handler gates on their combined state (shouldHandleKeydown).
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
+  const [huddleOpen, setHuddleOpen] = useState(false);
+  // C12a: DND state for the palette label (null = not fetched yet).
+  // Finding (documented): C6's DND is a MANUAL OVERRIDE — user_settings
+  // carries dnd_override_until (unix seconds) plus a daily schedule. There
+  // is no dedicated toggle endpoint, so the palette flips the override
+  // on (1 hour) / off via the existing GET/PUT /me/settings.
+  const [dndOn, setDndOn] = useState<boolean | null>(null);
+  // C12a: keyboard message navigation — the highlighted row index in the
+  // open channel (oldest-first) + a "open this thread" request.
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [threadRequest, setThreadRequest] = useState<{ messageId: string; nonce: number } | null>(null);
+  // C12a: the palette's "New feature request" nonce (bump -> the board
+  // opens the composer and focuses its title input).
+  const [requestComposerNonce, setRequestComposerNonce] = useState(0);
 
   const socketRef = useRef<DeckSocket | null>(null);
   const handlersRef = useRef<Map<string, ChannelHandler>>(new Map());
@@ -86,6 +108,20 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
   /** C8a: mirror of the bell panel's open state for the socket callback. */
   const bellOpenRef = useRef(bellOpen);
   bellOpenRef.current = bellOpen;
+  // C12a: mirrors for the global keydown handler (registered once — reading
+  // fresh values through refs keeps the listener stable across renders).
+  const overlayOpenRef = useRef(false);
+  overlayOpenRef.current = paletteOpen || helpOpen || huddleOpen || settingsOpen;
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  const userRef = useRef(user);
+  userRef.current = user;
+  /** C12a: the g-then-X sequence machine (a pure fn in keyboard.ts drives it). */
+  const gSeqRef = useRef<GSequenceState>(G_IDLE);
+  /** C12a: last keyboard-navigation snapshot ChannelView reported. */
+  const navRef = useRef<{ count: number; active: Message | null }>({ count: 0, active: null });
+  const activeIndexRef = useRef<number | null>(null);
+  activeIndexRef.current = activeIndex;
   /** Typing timestamps (channel -> user -> last-seen ms) for 3 s decay. */
   const typingTimesRef = useRef<Map<string, Map<string, number>>>(new Map());
   /** C9: mirror of the directory size, for the re-fetch-on-return guard. */
@@ -411,6 +447,8 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
   const selectChannel = useCallback(
     (id: string) => {
       setActiveId(id);
+      // C12a: a new channel starts with no keyboard highlight.
+      setActiveIndex(null);
       setUnreadMeta((m) => {
         const meta = m.get(id);
         if (meta && meta.last > meta.read) queueRead(id, meta.last);
@@ -523,6 +561,170 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
       });
   }, [api]);
 
+  // C12a: command palette actions — every item is built from state the
+  // Shell already holds (channels, role, DND override); no new endpoints.
+  const openPalette = useCallback(() => {
+    setPaletteOpen(true);
+  }, []);
+
+  const paletteGotoChannel = useCallback(
+    (id: string) => {
+      // A plain channel select lands at the default position — the
+      // rationale for NOT passing ?focus=none is documented in
+      // CommandPalette.tsx (the C6 focus machinery would page backwards
+      // hunting for a message id literally called "none").
+      setView("channels");
+      selectChannel(id);
+    },
+    [selectChannel],
+  );
+
+  const paletteNewRequest = useCallback(() => {
+    setView("requests");
+    setBellOpen(false);
+    setRequestComposerNonce((n) => n + 1);
+  }, []);
+
+  const paletteToggleDnd = useCallback(() => {
+    void (async () => {
+      try {
+        const s = await api.getSettings();
+        const on = s.dnd_override_until !== null && s.dnd_override_until * 1000 > Date.now();
+        const saved = await api.updateSettings({
+          ...s,
+          dnd_override_until: on ? null : Math.floor(Date.now() / 1000) + 3600,
+        });
+        setDndOn(
+          saved.dnd_override_until !== null && saved.dnd_override_until * 1000 > Date.now(),
+        );
+      } catch {
+        // non-fatal: the label reverts to neutral on the next open
+      }
+    })();
+  }, [api]);
+
+  // C12a: fetch the DND override only while the palette is open — the
+  // label must reflect the current state, and this stays off the hot path.
+  useEffect(() => {
+    if (!paletteOpen) return;
+    let cancelled = false;
+    setDndOn(null);
+    void api
+      .getSettings()
+      .then((s) => {
+        if (!cancelled)
+          setDndOn(s.dnd_override_until !== null && s.dnd_override_until * 1000 > Date.now());
+      })
+      .catch(() => {
+        if (!cancelled) setDndOn(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [paletteOpen, api]);
+
+  // C12a: ChannelView reports its keyboard-navigation snapshot (window
+  // size + the highlighted message) so Enter/p/b can act on the right
+  // message without the Shell keeping a second copy of the list.
+  const handleNavChange = useCallback((nav: { count: number; active: Message | null }) => {
+    navRef.current = nav;
+  }, []);
+
+  // C12a: THE global keyboard map — one handler (see keyboard.ts, the
+  // single source of truth that also drives the help overlay). Gated by
+  // shouldHandleKeydown: never while typing, and never while an overlay
+  // owns the keyboard (the palette/help/huddle/settings handle their own).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      if (
+        !shouldHandleKeydown({
+          tag: el?.tagName ?? "",
+          isContentEditable: el?.isContentEditable ?? false,
+          overlayOpen: overlayOpenRef.current,
+        })
+      ) {
+        return;
+      }
+      // Ctrl+K / Cmd+K — open (or close) the command palette.
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+        return;
+      }
+      // ? — toggle the keyboard help overlay.
+      if (e.key === "?") {
+        e.preventDefault();
+        setHelpOpen((o) => !o);
+        return;
+      }
+      // Alt+1..9 — jump to channel N in sidebar order (1-based, e.code so
+      // it is layout-independent). An index beyond the list (or an empty
+      // list) is a no-op with no error: the shortcut simply does not exist
+      // beyond the first nine visible channels.
+      if (e.altKey && !e.ctrlKey && !e.metaKey && /^Digit[1-9]$/.test(e.code)) {
+        e.preventDefault();
+        const ch = sortChannels(channelsRef.current)[Number(e.code.slice(5)) - 1];
+        if (!ch) return;
+        setView("channels");
+        selectChannel(ch.id);
+        return;
+      }
+      // g-then-X — view navigation (the pure machine owns window/expiry).
+      const lower = e.key.toLowerCase();
+      if (lower.length === 1 && (lower === "g" || gSeqRef.current.pending)) {
+        const wasPending = gSeqRef.current.pending;
+        const step = stepGSequence(gSeqRef.current, lower, Date.now());
+        gSeqRef.current = step.state;
+        if (step.action === "admin") {
+          if (userRef.current?.role !== "admin") return; // spec: else no-op
+          handleView("admin");
+        } else if (step.action) {
+          handleView(step.action);
+        } else if (wasPending && lower !== "g") {
+          return; // the keypress was consumed cancelling the pending 'g'
+        }
+        if (step.action) return;
+      }
+      // Channel-view message navigation (the first arrow starts on the
+      // newest message of the loaded window).
+      if (viewRef.current !== "channels") return;
+      const nav = navRef.current;
+      if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+        e.preventDefault();
+        if (nav.count === 0) return;
+        setActiveIndex((a) => {
+          const cur = a ?? nav.count - 1;
+          return e.key === "ArrowDown" ? Math.min(nav.count - 1, cur + 1) : Math.max(0, cur - 1);
+        });
+        return;
+      }
+      if (activeIndexRef.current === null) return;
+      const msg = nav.active;
+      if (!msg) return;
+      if (e.key === "Enter") {
+        // preventDefault also stops a focused button re-firing on Enter.
+        e.preventDefault();
+        setThreadRequest({ messageId: msg.id, nonce: Date.now() });
+        return;
+      }
+      if ((e.key === "p" || e.key === "P") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        if (userRef.current?.role !== "admin") return; // pin is admin-only
+        e.preventDefault();
+        const cid = activeIdRef.current;
+        if (cid) void api.pinMessage(cid, msg.id).catch(() => {});
+        return;
+      }
+      if ((e.key === "b" || e.key === "B") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        const cid = activeIdRef.current;
+        if (cid) void api.saveMessage(cid, msg.id).catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [api, handleView, selectChannel]);
+
   const activeChannel = channels.find((c) => c.id === activeId) ?? null;
 
   // C4: sidebar badges — unread count per channel (last - read).
@@ -564,6 +766,9 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
         onView={handleView}
       />
       <main className="flex min-w-0 flex-1 flex-col bg-shell-900">
+        {/* C12a: view-switch fade — the content area is keyed by the active
+         * view, so every switch replays the 120 ms fade-in (see index.css). */}
+        <div key={view} className="deck-fade-in flex min-h-0 flex-1 flex-col">
         {view === "admin" && user?.role === "admin" ? (
           <AdminConsole />
         ) : view === "requests" ? (
@@ -619,6 +824,9 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
               focusId={requestFocus}
               onFocusConsumed={() => setRequestFocus(null)}
               refreshKey={requestRefresh}
+              // C12a: the palette's "New feature request" expands the
+              // composer and focuses its title input.
+              focusComposer={requestComposerNonce}
             />
           </>
         ) : view === "saved" ? (
@@ -681,6 +889,10 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
               // C11: voice huddles — the mic button is only visible when
               // the server says voice is configured (boot probe).
               huddleEnabled={huddleEnabled}
+              // C12a: palette hint chip + huddle modal state (the global
+              // key handler goes inert while the huddle owns the keyboard).
+              onOpenPalette={openPalette}
+              onHuddleToggle={setHuddleOpen}
               bell={
                 <NotificationBell
                   items={notifItems}
@@ -709,6 +921,10 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
               focusRequest={focusRequest}
               // C9: bot badge + slash-command composer.
               botIds={botIds}
+              // C12a: keyboard message navigation (highlight + actions).
+              activeIndex={activeIndex}
+              onNavChange={handleNavChange}
+              threadRequest={threadRequest}
             />
           </>
         ) : (
@@ -727,7 +943,26 @@ export function Shell({ huddleEnabled }: { huddleEnabled: boolean }) {
             )}
           </div>
         )}
+        </div>
       </main>
+      {/* C12a: the command palette (Ctrl+K) — rendered only while open so
+       * it can take and restore focus cleanly (see CommandPalette.tsx). */}
+      {paletteOpen && (
+        <CommandPalette
+          channels={channels}
+          isAdmin={user?.role === "admin"}
+          dndOn={dndOn}
+          onClose={() => setPaletteOpen(false)}
+          onGotoChannel={paletteGotoChannel}
+          onGotoView={handleView}
+          onNewRequest={paletteNewRequest}
+          onOpenSettings={() => setSettingsOpen(true)}
+          onToggleDnd={paletteToggleDnd}
+          onLogout={clearSession}
+        />
+      )}
+      {/* C12a: the keyboard help overlay, rendered from KEYBOARD_MAP. */}
+      <KeyboardHelp open={helpOpen} onClose={() => setHelpOpen(false)} />
       {/* C6: personal settings (DND override + daily schedule, email digest). */}
       <SettingsModal open={settingsOpen} onClose={() => setSettingsOpen(false)} />
     </div>
