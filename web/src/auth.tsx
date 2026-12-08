@@ -19,6 +19,8 @@ interface AuthContextValue {
   /** Current in-memory access token (or null) — for the WS client. */
   getAccessToken: () => string | null;
   login: (email: string, password: string) => Promise<void>;
+  /** C7a: LDAP/AD login (same session handling as password login). */
+  ldapLogin: (user: string, password: string) => Promise<void>;
   register: (email: string, password: string, displayName: string) => Promise<void>;
   /** C6: forced password change — adopts the fresh pair (all other sessions
    * are invalidated server-side). */
@@ -65,13 +67,46 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUser(pair.user);
   }, []);
 
-  // Boot: if a refresh token is stored, rotate it (gets a fresh access
-  // token) then GET /me to re-fetch the user from the DB (a renamed
-  // account shows fresh). A dead refresh token drops the session.
+  // Boot: an OIDC SSO return lands here with the fresh pair in the URL
+  // fragment (`/#token=<access>&refresh=<refresh>`). Consume it exactly
+  // like a login response, then clear the fragment via replaceState —
+  // BEFORE the Shell can render (ready stays false until this finishes)
+  // — so the tokens never survive in the address bar or history.
+  // Otherwise: if a refresh token is stored, rotate it (gets a fresh
+  // access token) then GET /me to re-fetch the user from the DB (a
+  // renamed account shows fresh). A dead refresh token drops the session.
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      if (loadRefreshToken()) {
+      let fragmentPair: { access: string; refresh: string } | null = null;
+      const hash = window.location.hash;
+      if (hash.startsWith("#token=")) {
+        const params = new URLSearchParams(hash.slice("#token=".length));
+        const access = params.get("token");
+        const refresh = params.get("refresh");
+        // replaceState (not push): the credentials-bearing URL must not
+        // linger as a history entry; strip the fragment either way.
+        window.history.replaceState(
+          window.history.state,
+          "",
+          window.location.pathname + window.location.search,
+        );
+        if (access && refresh) fragmentPair = { access, refresh };
+      }
+      if (fragmentPair) {
+        tokenRef.current = fragmentPair.access;
+        storeRefreshToken(fragmentPair.refresh);
+        try {
+          const fresh = await api.me();
+          if (!cancelled) setUser(fresh);
+        } catch {
+          // Malformed/expired pair — drop the session (LoginPage next).
+          if (!cancelled) {
+            tokenRef.current = null;
+            clearRefreshToken();
+          }
+        }
+      } else if (loadRefreshToken()) {
         try {
           const pair = await api.refresh();
           if (cancelled) return;
@@ -96,6 +131,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const login = useCallback(
     async (email: string, password: string) => {
       const pair = await api.login(email, password);
+      applySession(pair);
+    },
+    [api, applySession],
+  );
+
+  const ldapLogin = useCallback(
+    async (user: string, password: string) => {
+      const pair = await api.ldapLogin(user, password);
       applySession(pair);
     },
     [api, applySession],
@@ -137,12 +180,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       api,
       getAccessToken: () => tokenRef.current,
       login,
+      ldapLogin,
       register,
       changePassword,
       logout,
       clearSession,
     }),
-    [user, ready, api, login, register, changePassword, logout, clearSession],
+    [user, ready, api, login, ldapLogin, register, changePassword, logout, clearSession],
   );
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;

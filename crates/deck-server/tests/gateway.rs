@@ -2278,6 +2278,315 @@ async fn c6_deactivate_revokes_and_closes_ws() {
     assert_eq!(r.status(), 409, "cannot deactivate the last active admin");
 }
 
+/// C7a: with every SSO provider OFF (no DECK_OIDC_*/DECK_LDAP_*/DECK_SCIM_TOKEN
+/// env), the SSO routes 404 (feature probing stays opaque) and
+/// /auth/sso/methods reports only password.
+#[tokio::test]
+async fn c7a_sso_off_routes_and_methods() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    let server = match Server::spawn(&pg).await {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+
+    // The methods probe: password always on, SSO providers off.
+    let r = client
+        .get(format!("{base}/auth/sso/methods"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["password"], true, "password login is always available");
+    assert_eq!(v["oidc"], false, "OIDC off (no DECK_OIDC_ISSUER)");
+    assert_eq!(v["ldap"], false, "LDAP off (no DECK_LDAP_URL)");
+
+    // SSO routes 404 — not 403/500 — when the provider is disabled.
+    let r = client
+        .get(format!("{base}/auth/oidc/start"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "oidc/start is 404 with SSO off");
+    let r = client
+        .get(format!("{base}/auth/oidc/callback?code=x&state=y"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "oidc/callback is 404 with SSO off");
+    let r = client
+        .post(format!("{base}/auth/ldap/login"))
+        .json(&serde_json::json!({ "user": "u", "password": "p" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "ldap/login is 404 with LDAP off");
+
+    // SCIM off: the whole /scim tree 404s.
+    let r = client
+        .get(format!("{base}/scim/v2/Users"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 404, "scim tree 404s without DECK_SCIM_TOKEN");
+}
+
+/// C7a: the SCIM v2 Users lifecycle — create/list/get/dup-409/PATCH-
+/// deactivate/DELETE (deactivate, never hard-delete) — plus the SSO methods
+/// matrix with OIDC configured and the callback's unknown-state 400 (which
+/// is checked BEFORE any provider contact, so a fake issuer is safe).
+#[tokio::test]
+async fn c7a_scim_lifecycle_and_oidc_guards() {
+    let Some(pg) = test_pg_url() else {
+        skip_note();
+        return;
+    };
+    // SCIM on with a test-only token; OIDC "configured" with a well-formed
+    // but unreachable issuer (validates startup; no request in this test
+    // actually reaches the provider). LDAP stays off.
+    let scim_token = "scim-test-token-00000000-0000-0000-0000-000000000000";
+    let server = match Server::spawn_with_env(
+        &pg,
+        &[
+            ("DECK_SCIM_TOKEN", scim_token),
+            ("DECK_OIDC_ISSUER", "https://auth.example.com"),
+            ("DECK_OIDC_CLIENT_ID", "deck-test-client"),
+            ("DECK_OIDC_CLIENT_SECRET", "deck-test-secret"),
+            (
+                "DECK_OIDC_REDIRECT_URI",
+                "https://deck.example.com/auth/oidc/callback",
+            ),
+        ],
+    )
+    .await
+    {
+        Ok(s) => s,
+        Err(e) => panic!("test server failed: {e}"),
+    };
+    let base = format!("http://127.0.0.1:{}", server.port);
+    let client = reqwest::Client::new();
+    // Direct DB handle for row-level assertions (sso_provider, core
+    // membership, disabled_at).
+    let pool = sqlx::PgPool::connect(&pg)
+        .await
+        .expect("test pg url connects");
+
+    // Methods matrix: oidc now on, ldap still off.
+    let r = client
+        .get(format!("{base}/auth/sso/methods"))
+        .send()
+        .await
+        .unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["password"], true);
+    assert_eq!(v["oidc"], true, "OIDC on when DECK_OIDC_ISSUER is set");
+    assert_eq!(v["ldap"], false);
+
+    // Unknown OIDC state -> 400 BEFORE any provider contact (no network).
+    let r = client
+        .get(format!("{base}/auth/oidc/callback?code=x&state=not-issued"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 400, "unknown/expired state is a 400");
+
+    // SCIM auth: missing token and wrong token are 401s with the SCIM
+    // error body (not the Deck API error shape).
+    for (headers, label) in [
+        (Vec::new(), "missing token"),
+        (vec![("Authorization", "Bearer wrong-token")], "wrong token"),
+    ] {
+        let r = client
+            .get(format!("{base}/scim/v2/Users"))
+            .headers(
+                headers
+                    .iter()
+                    .fold(reqwest::header::HeaderMap::new(), |mut h, (k, v)| {
+                        h.insert(
+                            reqwest::header::HeaderName::from_static(k),
+                            v.parse().unwrap(),
+                        );
+                        h
+                    }),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401, "{label} -> 401");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(
+            v["schemas"][0].as_str().unwrap(),
+            "urn:ietf:params:scim:api:messages:2.0:Error",
+            "{label}: SCIM error shape"
+        );
+        assert_eq!(v["status"].as_str().unwrap(), "401");
+    }
+
+    let scim = |req: reqwest::RequestBuilder| async move {
+        req.header("Authorization", format!("Bearer {scim_token}"))
+            .send()
+            .await
+            .unwrap()
+    };
+
+    // CREATE: 201 + Location + SCIM user body.
+    let email = format!("c7a-scim-{}@example.com", Uuid::new_v4());
+    let r = scim(
+        client
+            .post(format!("{base}/scim/v2/Users"))
+            .json(&serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:schemas:core:1.0:User"],
+                "userName": email,
+                "name": { "givenName": "Cathy", "familyName": "Provision" },
+                "displayName": "Cathy Provision",
+                "active": true
+            })),
+    )
+    .await;
+    assert_eq!(r.status(), 201, "scim create 201");
+    let location = r
+        .headers()
+        .get("Location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let user: serde_json::Value = r.json().await.unwrap();
+    let id = user["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        location.as_deref(),
+        Some(format!("/scim/v2/Users/{id}").as_str()),
+        "Location header points at the new user"
+    );
+    assert_eq!(user["userName"].as_str().unwrap(), email.as_str());
+    assert_eq!(user["active"], true);
+    assert_eq!(user["meta"]["resourceType"].as_str().unwrap(), "User");
+    assert_eq!(user["deckRole"].as_str().unwrap(), "member", "default role");
+
+    // Row level: sso_provider='scim', a Deck-generated subject, and the
+    // user is a member of the company-wide 'general' channel (the existing
+    // core-membership helper).
+    let (provider, subject): (String, Option<String>) = sqlx::query_as(
+        "SELECT sso_provider, sso_subject FROM users WHERE lower(email) = lower($1)",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .expect("scim row exists");
+    assert_eq!(provider, "scim");
+    assert!(subject.is_some(), "sso_subject is a Deck-generated uuid");
+    let membership: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM channel_members cm
+         JOIN channels c ON c.id = cm.channel_id
+         WHERE c.team_id IS NULL AND c.name = 'general'
+           AND cm.user_id = (SELECT id FROM users WHERE lower(email) = lower($1))",
+    )
+    .bind(&email)
+    .fetch_one(&pool)
+    .await
+    .expect("membership count");
+    assert_eq!(membership, 1, "core membership in 'general'");
+
+    // LIST: the new user appears; totalResults >= 1.
+    let r = scim(client.get(format!("{base}/scim/v2/Users"))).await;
+    assert_eq!(r.status(), 200);
+    let list: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(
+        list["schemas"][0].as_str().unwrap(),
+        "urn:ietf:params:scim:schemas:core:1.0:ListResponse"
+    );
+    assert!(list["totalResults"].as_u64().unwrap() >= 1);
+    assert!(
+        list["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["id"] == id),
+        "created user is in the list"
+    );
+
+    // GET by id.
+    let r = scim(client.get(format!("{base}/scim/v2/Users/{id}"))).await;
+    assert_eq!(r.status(), 200);
+    assert_eq!(
+        r.json::<serde_json::Value>().await.unwrap()["userName"],
+        email
+    );
+
+    // DUPLICATE email -> 409 SCIM uniquenessViolation.
+    let r = scim(
+        client
+            .post(format!("{base}/scim/v2/Users"))
+            .json(&serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:schemas:core:1.0:User"],
+                "userName": email,
+                "displayName": "Duplicate"
+            })),
+    )
+    .await;
+    assert_eq!(r.status(), 409, "dup email is 409");
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["scimType"].as_str().unwrap(), "uniquenessViolation");
+
+    // PATCH active=false -> deactivate (disabled_at + login 401).
+    let r = scim(
+        client
+            .patch(format!("{base}/scim/v2/Users/{id}"))
+            .json(&serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "ops": [{ "op": "replace", "path": "active", "value": false }]
+            })),
+    )
+    .await;
+    assert_eq!(r.status(), 200, "patch active=false");
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["active"], false);
+    let l = client
+        .post(format!("{base}/auth/login"))
+        .json(&serde_json::json!({ "email": email, "password": "whatever-99" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(l.status(), 401, "deactivated account cannot log in");
+    let disabled: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT disabled_at FROM users WHERE lower(email) = lower($1)")
+            .bind(&email)
+            .fetch_one(&pool)
+            .await
+            .expect("row");
+    assert!(disabled.is_some(), "disabled_at is stamped");
+
+    // DELETE -> 204 and the row STAYS (deactivated; never hard-deleted).
+    let r = scim(client.delete(format!("{base}/scim/v2/Users/{id}"))).await;
+    assert_eq!(r.status(), 204, "scim delete 204");
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM users WHERE lower(email) = lower($1)")
+        .bind(&email)
+        .fetch_one(&pool)
+        .await
+        .expect("row count");
+    assert_eq!(rows, 1, "SCIM DELETE must not hard-delete the row");
+    let r = scim(client.get(format!("{base}/scim/v2/Users/{id}"))).await;
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["active"], false, "still deactivated after DELETE");
+
+    // Sanity: PATCH active=true re-enables (the SCIM enable path).
+    let r = scim(
+        client
+            .patch(format!("{base}/scim/v2/Users/{id}"))
+            .json(&serde_json::json!({
+                "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+                "ops": [{ "op": "replace", "path": "active", "value": true }]
+            })),
+    )
+    .await;
+    assert_eq!(r.status(), 200);
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["active"], true, "re-enabled");
+}
+
 /// Count regular files under `dir` recursively (including .tmp).
 fn count_files_under(dir: &std::path::Path) -> u64 {
     let mut n = 0u64;

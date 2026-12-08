@@ -32,6 +32,14 @@ crates/deck-server/src/digest.rs email
 # x.io addresses only (they exist to prove email addresses never match).
 crates/deck-server/src/mentions.rs email
 
+# ldap.rs unit-test fixtures: example.com mail-attribute values only, no real
+# identities.
+crates/deck-server/src/ldap.rs email
+
+# scim.rs unit-test fixtures: example.com SCIM userName/email values only, no
+# real identities.
+crates/deck-server/src/scim.rs email
+
 # AdminConsole invite form: example.com placeholder in the email input.
 web/src/components/AdminConsole.tsx email
 

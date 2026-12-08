@@ -10,6 +10,7 @@ import type {
   NotificationList,
   NotifyLevel,
   ReactionResult,
+  SsoMethods,
   ThreadPage,
   TokenPair,
   User,
@@ -486,6 +487,24 @@ export class Api {
   /** Login (no bearer needed; no 401 retry). */
   async login(email: string, password: string): Promise<TokenPair> {
     return this.request<TokenPair>("/auth/login", { method: "POST", json: { email, password } }, true);
+  }
+
+  /**
+   * C7a: LDAP/AD login — same session contract as password login (the
+   * server resolves the user from the directory by email and returns the
+   * same token-pair shape).
+   */
+  async ldapLogin(user: string, password: string): Promise<TokenPair> {
+    return this.request<TokenPair>(
+      "/auth/ldap/login",
+      { method: "POST", json: { user, password } },
+      true,
+    );
+  }
+
+  /** C7a: which login methods the server has enabled (drives the page UI). */
+  async ssoMethods(): Promise<SsoMethods> {
+    return this.request<SsoMethods>("/auth/sso/methods");
   }
 
   /** Bootstrap registration (open in C2; gated in C6). */

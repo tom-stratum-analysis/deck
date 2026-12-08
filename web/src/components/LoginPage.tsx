@@ -1,18 +1,42 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { ApiError } from "../api";
 import { useAuth } from "../auth";
 import { LogoMark } from "./icons";
+import type { SsoMethods } from "../types";
 
 type Mode = "login" | "register";
 
 export function LoginPage() {
-  const { login, register } = useAuth();
+  const { login, register, ldapLogin, api } = useAuth();
   const [mode, setMode] = useState<Mode>("login");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [displayName, setDisplayName] = useState("");
+  // C7a: LDAP/AD credentials (separate form, only shown when the server
+  // has LDAP enabled).
+  const [ldapUser, setLdapUser] = useState("");
+  const [ldapPassword, setLdapPassword] = useState("");
+  const [sso, setSso] = useState<SsoMethods | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // C7a: fetch the enabled login methods on mount and show the SSO
+  // options only when the server has them turned on. A failed fetch
+  // (server race at boot) just leaves the password form — no SSO UI.
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .ssoMethods()
+      .then((m) => {
+        if (!cancelled) setSso(m);
+      })
+      .catch(() => {
+        // stay password-only
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [api]);
 
   async function submit(e: FormEvent) {
     e.preventDefault();
@@ -25,6 +49,20 @@ export function LoginPage() {
       } else {
         await register(email, password, displayName);
       }
+      // success: the auth context flips and the shell renders
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : "Something went wrong — try again.");
+      setBusy(false);
+    }
+  }
+
+  async function submitLdap(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await ldapLogin(ldapUser, ldapPassword);
       // success: the auth context flips and the shell renders
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Something went wrong — try again.");
@@ -84,6 +122,60 @@ export function LoginPage() {
         >
           {mode === "login" ? "No account yet? Create one" : "Have an account? Sign in"}
         </button>
+
+        {/* C7a: SSO options — rendered only for methods the server has
+            enabled (GET /auth/sso/methods on mount). */}
+        {sso && (sso.oidc || sso.ldap) && (
+          <div className="mt-6 flex flex-col gap-3">
+            <div className="flex items-center gap-3">
+              <div className="h-px flex-1 bg-shell-600/40" />
+              <span className="text-[10px] font-medium uppercase tracking-widest text-ink-700">
+                Single sign-on
+              </span>
+              <div className="h-px flex-1 bg-shell-600/40" />
+            </div>
+            {sso.oidc && (
+              <button
+                type="button"
+                onClick={() => {
+                  // The provider flow is a full-page redirect: start the
+                  // code flow, return at /auth/oidc/callback, which bounces
+                  // to `/#token=...` — consumed by the auth context on boot.
+                  window.location.href = "/auth/oidc/start";
+                }}
+                className="w-full rounded-lg border border-shell-600/60 bg-shell-800 px-4 py-2.5 text-sm font-semibold text-ink-100 transition-colors hover:border-brand-400/60"
+              >
+                Sign in with SSO
+              </button>
+            )}
+            {sso.ldap && (
+              <form onSubmit={(e) => void submitLdap(e)} className="flex flex-col gap-3">
+                <Field
+                  label="AD username"
+                  value={ldapUser}
+                  onChange={setLdapUser}
+                  autoComplete="username"
+                  placeholder="username"
+                />
+                <Field
+                  label="AD password"
+                  value={ldapPassword}
+                  onChange={setLdapPassword}
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="••••••••"
+                />
+                <button
+                  type="submit"
+                  disabled={busy || !ldapUser || !ldapPassword}
+                  className="w-full rounded-lg border border-shell-600/60 bg-shell-800 px-4 py-2.5 text-sm font-semibold text-ink-100 transition-colors hover:border-brand-400/60 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  Sign in with AD
+                </button>
+              </form>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

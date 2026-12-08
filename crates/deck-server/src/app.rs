@@ -10,8 +10,8 @@ use sqlx::PgPool;
 use std::path::PathBuf;
 
 use crate::{
-    admin, auth_api, files_api, hub::Hub, messages, metrics::Metrics, notifications,
-    sessions::Sessions, static_srv, ws,
+    admin, auth_api, files_api, hub::Hub, ldap, messages, metrics::Metrics, notifications, oidc,
+    scim, sessions::Sessions, sso, static_srv, ws,
 };
 
 /// Shared application state, passed to every handler via axum State.
@@ -31,6 +31,10 @@ pub struct AppState {
     /// Upload size cap in MiB (C5). The byte math + streaming enforcement
     /// live in `files_api`.
     pub max_upload_mb: u64,
+    /// C7a: SSO (OIDC + LDAP/AD) and SCIM state. Each feature is
+    /// independently enabled/disabled by config; the handlers 404 when
+    /// theirs is off.
+    pub sso: sso::SsoState,
 }
 
 /// JSON API error: `{"error": "<message>"}` with the given status.
@@ -130,6 +134,26 @@ pub fn router(state: AppState, web_dist: Option<PathBuf>) -> Router {
             .route("/auth/login", post(auth_api::login))
             .route("/auth/refresh", post(auth_api::refresh))
             .route("/auth/logout", post(auth_api::logout))
+            // C7a: SSO — OIDC (discovered provider), LDAP/AD direct bind,
+            // and the login-methods probe the web LoginPage renders from.
+            // Each provider 404s its own routes when disabled.
+            .route("/auth/sso/methods", get(sso::sso_methods))
+            .route("/auth/oidc/start", get(oidc::start))
+            .route("/auth/oidc/callback", get(oidc::callback))
+            .route("/auth/ldap/login", post(ldap::login))
+            // C7a: SCIM v2 Users for enterprise IdPs. Gated by the SCIM
+            // bearer token inside each handler (401), the whole tree 404s
+            // when DECK_SCIM_TOKEN is unset.
+            .route(
+                "/scim/v2/Users",
+                get(scim::list_users).post(scim::create_user),
+            )
+            .route(
+                "/scim/v2/Users/{id}",
+                get(scim::get_user)
+                    .patch(scim::patch_user)
+                    .delete(scim::delete_user),
+            )
             .route("/me", get(auth_api::me))
             // C6: notification inbox + user settings (DND, digest) +
             // self-service password change.

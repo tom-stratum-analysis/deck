@@ -5,6 +5,172 @@
 
 use std::net::IpAddr;
 
+/// C7a: resolved OIDC (OpenID Connect) settings. All values trimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OidcSettings {
+    /// Issuer URL (the `iss` of the provider; discovery runs against it).
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret: String,
+    /// Where the provider redirects back to (`/auth/oidc/callback`).
+    pub redirect_uri: String,
+}
+
+/// C7a: resolved LDAP/AD settings. All values trimmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LdapSettings {
+    /// `ldap://` (plain) or `ldaps://` (TLS) server URL.
+    pub url: String,
+    /// Directory base DN (validated at startup; scopes the directory).
+    pub base_dn: String,
+    /// Template for the user's OWN DN: `{user}` is replaced with the
+    /// username (RFC4515-escaped), and the bind runs as that DN with the
+    /// user's password — a successful bind proves the credentials.
+    pub user_dn_template: String,
+    /// Base DN the login search runs under.
+    pub search_base: String,
+    /// Attribute matched against the username (default sAMAccountName).
+    pub user_attr: String,
+    /// Attribute holding the email (default mail).
+    pub email_attr: String,
+    /// Attribute holding the display name (default displayName).
+    pub name_attr: String,
+}
+
+/// An LDAP attribute name: 1..=64 alphanumeric characters (attribute
+/// names in search filters are NOT values — a bad name breaks the filter
+/// grammar or lets the config inject filter syntax).
+fn ldap_attr(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(format!(
+            "LDAP attribute name must be 1..=64 alphanumeric characters, got {name:?}"
+        ));
+    }
+    Ok(())
+}
+
+/// C7a: parse + validate the OIDC env vars. `Ok(None)` when the issuer is
+/// blank/absent (SSO off); `Err` with a clear message when the issuer is
+/// set but any other required value is missing or malformed.
+pub fn oidc_settings(
+    issuer: &str,
+    client_id: &str,
+    client_secret: &str,
+    redirect_uri: &str,
+) -> Result<Option<OidcSettings>, String> {
+    let issuer = issuer.trim();
+    if issuer.is_empty() {
+        return Ok(None);
+    }
+    let client_id = client_id.trim();
+    let client_secret = client_secret.trim();
+    let redirect_uri = redirect_uri.trim();
+    let parsed = url::Url::parse(issuer)
+        .map_err(|_| format!("DECK_OIDC_ISSUER must be an absolute http(s) URL, got {issuer:?}"))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(format!(
+            "DECK_OIDC_ISSUER must use the http or https scheme, got {issuer:?}"
+        ));
+    }
+    match parsed.host_str() {
+        Some(host) if !host.is_empty() => {}
+        _ => return Err(format!("DECK_OIDC_ISSUER has no host, got {issuer:?}")),
+    }
+    if client_id.is_empty() {
+        return Err("DECK_OIDC_CLIENT_ID is required when DECK_OIDC_ISSUER is set".into());
+    }
+    if client_secret.is_empty() {
+        return Err("DECK_OIDC_CLIENT_SECRET is required when DECK_OIDC_ISSUER is set".into());
+    }
+    if redirect_uri.is_empty() {
+        return Err("DECK_OIDC_REDIRECT_URI is required when DECK_OIDC_ISSUER is set".into());
+    }
+    let redirect = url::Url::parse(redirect_uri).map_err(|_| {
+        format!(
+            "DECK_OIDC_REDIRECT_URI must be an absolute URL (e.g. https://deck.example.com/auth/oidc/callback), got {redirect_uri:?}"
+        )
+    })?;
+    if redirect.scheme() != "https" && redirect.scheme() != "http" {
+        return Err(format!(
+            "DECK_OIDC_REDIRECT_URI must use the http or https scheme, got {redirect_uri:?}"
+        ));
+    }
+    Ok(Some(OidcSettings {
+        issuer: issuer.to_string(),
+        client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
+        redirect_uri: redirect_uri.to_string(),
+    }))
+}
+
+/// C7a: parse + validate the LDAP/AD env vars. `Ok(None)` when the URL is
+/// blank/absent (LDAP SSO off); `Err` with a clear message otherwise.
+pub fn ldap_settings(
+    url: &str,
+    base_dn: &str,
+    user_dn_template: &str,
+    search_base: &str,
+    user_attr: &str,
+    email_attr: &str,
+    name_attr: &str,
+) -> Result<Option<LdapSettings>, String> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Ok(None);
+    }
+    if !url.starts_with("ldap://") && !url.starts_with("ldaps://") {
+        return Err(format!(
+            "DECK_LDAP_URL must start with ldap:// or ldaps://, got {url:?}"
+        ));
+    }
+    let base_dn = base_dn.trim();
+    if base_dn.is_empty() {
+        return Err("DECK_LDAP_BASE_DN is required when DECK_LDAP_URL is set".into());
+    }
+    let user_dn_template = user_dn_template.trim();
+    if !user_dn_template.contains("{user}") {
+        return Err(format!(
+            "DECK_LDAP_USER_DN_TEMPLATE must contain {{user}} for the username substitution, got {user_dn_template:?}"
+        ));
+    }
+    let search_base = search_base.trim();
+    if search_base.is_empty() {
+        return Err("DECK_LDAP_SEARCH_BASE is required when DECK_LDAP_URL is set".into());
+    }
+    let user_attr = user_attr.trim();
+    let email_attr = email_attr.trim();
+    let name_attr = name_attr.trim();
+    // Attribute NAMES are config (not user input): they default to the
+    // Active Directory standard set when blank.
+    let user_attr = if user_attr.is_empty() {
+        "sAMAccountName"
+    } else {
+        user_attr
+    };
+    let email_attr = if email_attr.is_empty() {
+        "mail"
+    } else {
+        email_attr
+    };
+    let name_attr = if name_attr.is_empty() {
+        "displayName"
+    } else {
+        name_attr
+    };
+    ldap_attr(user_attr)?;
+    ldap_attr(email_attr)?;
+    ldap_attr(name_attr)?;
+    Ok(Some(LdapSettings {
+        url: url.to_string(),
+        base_dn: base_dn.to_string(),
+        user_dn_template: user_dn_template.to_string(),
+        search_base: search_base.to_string(),
+        user_attr: user_attr.to_string(),
+        email_attr: email_attr.to_string(),
+        name_attr: name_attr.to_string(),
+    }))
+}
+
 /// Validate a port: a u16 in 1..=65535.
 pub fn port(s: &str) -> Result<u16, String> {
     match s.parse::<u16>() {

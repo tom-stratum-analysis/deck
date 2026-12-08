@@ -27,6 +27,15 @@ pub struct Config {
     /// From: address for digest mail (DECK_SMTP_FROM; optional — derived
     /// from the URL's user part when unset, then deck@localhost).
     pub smtp_from: Option<String>,
+    /// C7a: OIDC SSO settings (DECK_OIDC_*). `None` = OIDC SSO off —
+    /// /auth/oidc/* routes 404.
+    pub oidc: Option<validate::OidcSettings>,
+    /// C7a: LDAP/AD SSO settings (DECK_LDAP_*). `None` = LDAP SSO off —
+    /// /auth/ldap/login 404s.
+    pub ldap: Option<validate::LdapSettings>,
+    /// C7a: SCIM v2 bearer token (DECK_SCIM_TOKEN). `None` = the entire
+    /// /scim tree 404s.
+    pub scim_token: Option<String>,
 }
 
 /// Path of the local env file (DECK_ENV_FILE, default `./deck.env`).
@@ -78,6 +87,28 @@ pub fn load() -> Result<Config, String> {
         }
         _ => None,
     };
+    // C7a: SSO configuration. Each provider is off until its anchor var is
+    // set; the validators fail startup with a clear message when the anchor
+    // is set but a companion var is missing (no half-configured SSO).
+    let oidc = validate::oidc_settings(
+        &std::env::var("DECK_OIDC_ISSUER").unwrap_or_default(),
+        &std::env::var("DECK_OIDC_CLIENT_ID").unwrap_or_default(),
+        &std::env::var("DECK_OIDC_CLIENT_SECRET").unwrap_or_default(),
+        &std::env::var("DECK_OIDC_REDIRECT_URI").unwrap_or_default(),
+    )?;
+    let ldap = validate::ldap_settings(
+        &std::env::var("DECK_LDAP_URL").unwrap_or_default(),
+        &std::env::var("DECK_LDAP_BASE_DN").unwrap_or_default(),
+        &std::env::var("DECK_LDAP_USER_DN_TEMPLATE").unwrap_or_default(),
+        &std::env::var("DECK_LDAP_SEARCH_BASE").unwrap_or_default(),
+        &std::env::var("DECK_LDAP_USER_ATTR").unwrap_or_default(),
+        &std::env::var("DECK_LDAP_EMAIL_ATTR").unwrap_or_default(),
+        &std::env::var("DECK_LDAP_NAME_ATTR").unwrap_or_default(),
+    )?;
+    let scim_token = std::env::var("DECK_SCIM_TOKEN")
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
     Ok(Config {
         host,
         port,
@@ -86,6 +117,9 @@ pub fn load() -> Result<Config, String> {
         max_upload_mb,
         smtp_url,
         smtp_from,
+        oidc,
+        ldap,
+        scim_token,
     })
 }
 
@@ -102,6 +136,19 @@ mod tests {
         std::env::remove_var("DECK_MAX_UPLOAD_MB");
         std::env::remove_var("DECK_SMTP_URL");
         std::env::remove_var("DECK_SMTP_FROM");
+        // C7a: SSO is off unless configured.
+        std::env::remove_var("DECK_OIDC_ISSUER");
+        std::env::remove_var("DECK_OIDC_CLIENT_ID");
+        std::env::remove_var("DECK_OIDC_CLIENT_SECRET");
+        std::env::remove_var("DECK_OIDC_REDIRECT_URI");
+        std::env::remove_var("DECK_LDAP_URL");
+        std::env::remove_var("DECK_LDAP_BASE_DN");
+        std::env::remove_var("DECK_LDAP_USER_DN_TEMPLATE");
+        std::env::remove_var("DECK_LDAP_SEARCH_BASE");
+        std::env::remove_var("DECK_LDAP_USER_ATTR");
+        std::env::remove_var("DECK_LDAP_EMAIL_ATTR");
+        std::env::remove_var("DECK_LDAP_NAME_ATTR");
+        std::env::remove_var("DECK_SCIM_TOKEN");
         let c = load().expect("load with defaults");
         assert_eq!(c.host, std::net::IpAddr::from([127, 0, 0, 1]));
         assert_eq!(c.port, 8080);
@@ -111,6 +158,10 @@ mod tests {
         // C6: SMTP is optional — unset means the digest task is off.
         assert!(c.smtp_url.is_none());
         assert!(c.smtp_from.is_none());
+        // C7a: SSO is off by default (every provider disabled).
+        assert!(c.oidc.is_none());
+        assert!(c.ldap.is_none());
+        assert!(c.scim_token.is_none());
 
         std::env::set_var("DECK_PORT", "not-a-port");
         let err = load().expect_err("bad port must fail");

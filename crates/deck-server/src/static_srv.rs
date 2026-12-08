@@ -27,6 +27,7 @@ const API_PREFIXES: &[&str] = &[
     "/channels",
     "/files",
     "/me",
+    "/scim",
     "/users",
     "/ws",
     "/healthz",
@@ -223,6 +224,12 @@ mod tests {
                 // C5 fields: healthz never touches the filesystem.
                 files_dir: std::env::temp_dir().join("deck-static-test-files"),
                 max_upload_mb: 50,
+                // C7a: SSO off (no config) — healthz never touches it.
+                sso: crate::sso::SsoState {
+                    oidc: None,
+                    ldap: None,
+                    scim_token: None,
+                },
             }
         }
 

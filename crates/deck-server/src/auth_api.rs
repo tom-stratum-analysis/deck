@@ -38,6 +38,15 @@ pub struct TokenResponse {
     user: UserJson,
 }
 
+impl TokenResponse {
+    /// C7a: the raw token pair (the OIDC callback needs the strings for
+    /// the fragment redirect; the struct's fields stay private so only
+    /// the constructor in this module can mint a response).
+    pub(crate) fn tokens(&self) -> (&str, &str) {
+        (&self.access_token, &self.refresh_token)
+    }
+}
+
 #[derive(Deserialize)]
 pub struct RegisterBody {
     email: String,
@@ -178,6 +187,8 @@ pub async fn register(
         &password_hash,
         role,
         false,
+        "password",
+        None,
     )
     .await
     {

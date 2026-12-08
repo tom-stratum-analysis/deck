@@ -47,6 +47,17 @@ pub async fn migrate(pool: &PgPool) -> Result<(), MigrateError> {
 /// login. If either insert fails the whole transaction rolls back, so a
 /// user without a core membership can never exist; and the trigger on
 /// core_membership makes the row immutable once committed.
+///
+/// C7a: `sso_provider` ('password'/'oidc'/'ldap'/'scim') and
+/// `sso_subject` (the provider-side identity, `None` for password accounts)
+/// ride in the same insert, so the SSO identity and the core membership are
+/// atomic. The `users_sso_unique` index enforces the no-double-linking
+/// policy for SSO providers (see 0009_sso.sql).
+///
+/// 8 scalar params rather than a struct: the fields are a flat 1:1 map of
+/// the `users` columns, and the call sites are the three auth paths that
+/// already hold all of them locally.
+#[allow(clippy::too_many_arguments)]
 pub async fn create_user_with_core_membership(
     pool: &PgPool,
     email: &str,
@@ -54,12 +65,15 @@ pub async fn create_user_with_core_membership(
     password_hash: &str,
     role: &str,
     must_change_password: bool,
+    sso_provider: &str,
+    sso_subject: Option<&str>,
 ) -> Result<Uuid, sqlx::Error> {
     let mut tx = pool.begin().await?;
 
     let user_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO users (email, display_name, password_hash, role, must_change_password)
-         VALUES ($1, $2, $3, $4, $5)
+        "INSERT INTO users (email, display_name, password_hash, role, must_change_password,
+                            sso_provider, sso_subject)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
          RETURNING id",
     )
     .bind(email)
@@ -67,6 +81,8 @@ pub async fn create_user_with_core_membership(
     .bind(password_hash)
     .bind(role)
     .bind(must_change_password)
+    .bind(sso_provider)
+    .bind(sso_subject)
     .fetch_one(&mut *tx)
     .await?;
 

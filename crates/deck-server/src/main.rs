@@ -15,11 +15,15 @@ mod envfile;
 mod files_api;
 mod hub;
 mod init;
+mod ldap;
 mod mentions;
 mod messages;
 mod metrics;
 mod notifications;
+mod oidc;
+mod scim;
 mod sessions;
+mod sso;
 mod static_srv;
 mod validate;
 mod ws;
@@ -140,6 +144,27 @@ async fn serve() -> ExitCode {
         println!("email digest disabled (no DECK_SMTP_URL)");
     }
 
+    // C7a: SSO (OIDC + LDAP/AD) and SCIM state. Each provider is
+    // independently off until its config is set; startup log lines below
+    // make the resulting login surface visible (secrets are never logged).
+    let sso = sso::SsoState::from_config(&config);
+    let mut login_methods = vec!["password".to_string()];
+    if sso.oidc_enabled() {
+        login_methods.push("oidc".to_string());
+    }
+    if sso.ldap_enabled() {
+        login_methods.push("ldap".to_string());
+    }
+    println!("sso: login via {}", login_methods.join(", "));
+    println!(
+        "scim: {}",
+        if sso.scim_enabled() {
+            "enabled (DECK_SCIM_TOKEN set)"
+        } else {
+            "disabled (no DECK_SCIM_TOKEN)"
+        }
+    );
+
     // Shared state: Postgres is the only durable store; hub/sessions/metrics
     // are in-memory (single node by design — multi-node later = stateless
     // WS nodes + pub/sub).
@@ -150,6 +175,7 @@ async fn serve() -> ExitCode {
         metrics: Arc::new(metrics::Metrics::new()),
         files_dir: config.files_dir.clone(),
         max_upload_mb: config.max_upload_mb,
+        sso,
     };
 
     let addr = SocketAddr::new(config.host, config.port);

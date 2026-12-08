@@ -113,6 +113,16 @@ export interface TokenPair {
   user: User;
 }
 
+/** C7a: which login methods the server has enabled (GET /auth/sso/methods). */
+export interface SsoMethods {
+  /** Password login is always available. */
+  password: boolean;
+  /** OIDC SSO on (window.location = '/auth/oidc/start'). */
+  oidc: boolean;
+  /** LDAP/AD direct login on (POST /auth/ldap/login). */
+  ldap: boolean;
+}
+
 // ── C6: notifications + settings + admin ──────────────────────────────────
 
 /** C6: one notification row targeting this user (mention/here/all). */

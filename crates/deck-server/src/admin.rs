@@ -154,6 +154,8 @@ pub async fn invite_user(
         &password_hash,
         role,
         true,
+        "password",
+        None,
     )
     .await
     {
