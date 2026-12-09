@@ -441,8 +441,11 @@ pub async fn put_settings(
     let email_digest: bool = match body.email_digest {
         Some(v) => v,
         None => {
+            // A user with no settings row yet has no row to fetch — the
+            // correlated subquery keeps the lookup one-row (default true)
+            // instead of erroring on an empty result.
             sqlx::query_scalar(
-                "SELECT COALESCE(email_digest, true) FROM user_settings WHERE user_id = $1",
+                "SELECT COALESCE((SELECT email_digest FROM user_settings WHERE user_id = $1), true)",
             )
             .bind(user_id)
             .fetch_one(&state.pool)

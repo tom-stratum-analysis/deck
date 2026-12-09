@@ -100,17 +100,29 @@ impl From<AuditRow> for AuditJson {
 #[derive(Debug, Serialize)]
 pub struct AuditListResponse {
     pub items: Vec<AuditJson>,
-    /// Keyset cursor for the next (older) page: the last item's id when a
-    /// FULL page came back (there may be an older page); None when the page
-    /// was short or empty.
+    /// Keyset cursor for the next (older) page: the last item's id when an
+    /// older page EXISTS (the fetch is limit+1, so this is exact — the
+    /// final page, even when full, carries no cursor); None otherwise.
     pub next_before_id: Option<i64>,
 }
 
 /// Build the keyset page response (pure — unit-tested).
-pub fn build_keyset_response(items: Vec<AuditJson>, page_limit: i64) -> AuditListResponse {
-    let next_before_id = match items.last() {
-        Some(last) if items.len() as i64 == page_limit => Some(last.id),
-        _ => None,
+///
+/// `items` is the raw `limit + 1` fetch (newest first); `has_more` says
+/// whether that fetch overflowed `limit`. The response truncates to
+/// `limit` items and carries a cursor exactly when an older page exists —
+/// the old heuristic (full page => cursor) emitted a cursor on the final
+/// page whenever it happened to be full, forcing a useless empty request.
+pub fn build_keyset_response(
+    mut items: Vec<AuditJson>,
+    page_limit: i64,
+    has_more: bool,
+) -> AuditListResponse {
+    let next_before_id = if has_more {
+        items.truncate(page_limit as usize);
+        items.last().map(|m| m.id)
+    } else {
+        None
     };
     AuditListResponse {
         items,
@@ -150,11 +162,14 @@ pub async fn list_audit(
         qb.push(" AND id < ");
         qb.push_bind(before_id);
     }
+    // Fetch limit+1 so the response knows EXACTLY whether an older page
+    // exists (a full final page must not carry a cursor).
     qb.push(" ORDER BY id DESC LIMIT ");
-    qb.push_bind(limit);
+    qb.push_bind(limit + 1);
     let rows: Vec<AuditRow> = qb.build_query_as().fetch_all(&state.pool).await?;
-    let items = rows.into_iter().map(Into::into).collect();
-    Ok(Json(build_keyset_response(items, limit)))
+    let items: Vec<AuditJson> = rows.into_iter().map(Into::into).collect();
+    let has_more = items.len() as i64 > limit;
+    Ok(Json(build_keyset_response(items, limit, has_more)))
 }
 
 const CSV_HEADER: &str =
@@ -352,21 +367,31 @@ mod tests {
     }
 
     #[test]
-    fn keyset_full_page_has_cursor() {
-        let r = build_keyset_response(vec![item(5), item(4), item(3)], 3);
+    fn keyset_more_rows_has_cursor() {
+        // The fetch overflowed the limit: truncate to it, cursor = last id.
+        let r = build_keyset_response(vec![item(5), item(4), item(3), item(2)], 3, true);
         assert_eq!(r.next_before_id, Some(3));
         assert_eq!(r.items.len(), 3);
     }
 
     #[test]
     fn keyset_short_page_has_no_cursor() {
-        let r = build_keyset_response(vec![item(2), item(1)], 3);
+        let r = build_keyset_response(vec![item(2), item(1)], 3, false);
+        assert_eq!(r.next_before_id, None);
+    }
+
+    #[test]
+    fn keyset_full_final_page_has_no_cursor() {
+        // Exactly a full page but the LAST page (no overflow row): no
+        // cursor — the client must not make an empty follow-up request.
+        let r = build_keyset_response(vec![item(5), item(4), item(3)], 3, false);
+        assert_eq!(r.items.len(), 3);
         assert_eq!(r.next_before_id, None);
     }
 
     #[test]
     fn keyset_empty_page_has_no_cursor() {
-        let r = build_keyset_response(Vec::new(), 3);
+        let r = build_keyset_response(Vec::new(), 3, false);
         assert!(r.items.is_empty());
         assert_eq!(r.next_before_id, None);
     }

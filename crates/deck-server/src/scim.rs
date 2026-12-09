@@ -112,6 +112,10 @@ pub struct ScimUser {
     #[serde(default)]
     pub schemas: Vec<String>,
     /// Deck user id (assigned by Deck on create; ignored on input).
+    ///
+    /// Per SCIM (RFC 7643) the Service Provider assigns `id`; provisioning
+    /// clients never send it, so it must deserialize from an absent field.
+    #[serde(default)]
     pub id: String,
     /// The account email.
     pub user_name: String,
@@ -925,16 +929,17 @@ mod tests {
         assert_eq!(back, u);
     }
 
-    /// Deserialization defaults: active=true, deckRole=member when absent.
+    /// Deserialization defaults: active=true, deckRole=member, id="" when
+    /// absent (SCIM clients never send `id` on create — the server assigns it).
     #[test]
     fn user_deserialize_defaults() {
         let raw: Value = json!({
             "schemas": [SCIM_USER_SCHEMA],
-            "id": "x",
             "userName": "u@example.com",
             "displayName": "U"
         });
         let u: ScimUser = serde_json::from_value(raw).expect("deserialize");
+        assert_eq!(u.id, "");
         assert!(u.active);
         assert_eq!(u.deck_role, "member");
         assert!(u.password.is_none());

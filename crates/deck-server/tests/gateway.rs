@@ -14,6 +14,11 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use uuid::Uuid;
 
+// Shared per-test-database helpers (fresh_test_db / drop_test_db /
+// sweep_leftovers) — also included by db.rs.
+#[path = "it_common.rs"]
+mod it_common;
+
 fn test_pg_url() -> Option<String> {
     std::env::var("DECK_TEST_PG_URL")
         .ok()
@@ -31,6 +36,20 @@ fn print_skip_note() {
 
 fn skip_note() {
     eprintln!("note: DECK_TEST_PG_URL not set — skipping gateway integration tests");
+}
+
+/// Last ~30 lines of a captured server-stderr buffer (failure
+/// diagnostics for spawn failures).
+fn stderr_tail(buf: &[u8]) -> String {
+    let s = String::from_utf8_lossy(buf);
+    let lines: Vec<&str> = s.lines().collect();
+    let skip = lines.len().saturating_sub(30);
+    lines
+        .iter()
+        .skip(skip)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// A running `deck serve` child process, killed on drop.
@@ -56,13 +75,19 @@ impl Server {
             .map_err(|e| format!("no local addr: {e}"))?
             .port();
 
-        // The test binary lives in target/debug/deps/; the bin is target/debug/deck.
-        let bin = std::env::current_exe()
-            .map_err(|e| format!("current_exe: {e}"))?
-            .parent()
-            .and_then(|p| p.parent())
-            .ok_or("cannot resolve binary dir")?
-            .join(format!("deck{}", std::env::consts::EXE_SUFFIX));
+        // Resolve the built `deck` binary. CARGO_BIN_EXE_deck is set by cargo
+        // for integration tests of the package owning the `deck` bin and is
+        // robust across cargo target-directory layouts; fall back to the
+        // classic target/debug/deck location derived from the test exe.
+        let bin = match std::env::var("CARGO_BIN_EXE_deck") {
+            Ok(p) => std::path::PathBuf::from(p),
+            Err(_) => std::env::current_exe()
+                .map_err(|e| format!("current_exe: {e}"))?
+                .parent()
+                .and_then(|p| p.parent())
+                .ok_or("cannot resolve binary dir")?
+                .join(format!("deck{}", std::env::consts::EXE_SUFFIX)),
+        };
         if !bin.is_file() {
             return Err(format!("binary not found at {}", bin.display()));
         }
@@ -81,6 +106,38 @@ impl Server {
         }
         let mut child = command.spawn().map_err(|e| format!("spawn deck: {e}"))?;
 
+        // Drain stderr continuously into a capped buffer: when the server
+        // fails to become healthy, the tail of this log lands in the error,
+        // so CI failures are self-explanatory (previously stderr was
+        // discarded and 'deck exited before becoming healthy' carried zero
+        // information).
+        let stderr_pipe = child.stderr.take().expect("stderr is piped");
+        let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_task = {
+            let buf = std::sync::Arc::clone(&stderr_buf);
+            // ChildStderr is a std reader, not an async one: block a
+            // runtime worker thread on it (the pipe only blocks while the
+            // child is alive and writing; we drain continuously).
+            tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                let mut stream = stderr_pipe;
+                let mut chunk = [0u8; 4096];
+                loop {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut g = buf.lock().unwrap();
+                            let room = 200 * 1024usize.saturating_sub(g.len());
+                            let take = n.min(room);
+                            if take > 0 {
+                                g.extend_from_slice(&chunk[..take]);
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
         let base = format!("http://127.0.0.1:{port}");
         let client = reqwest::Client::new();
         for _ in 0..100 {
@@ -91,16 +148,24 @@ impl Server {
                 _ => {}
             }
             if let Ok(Some(status)) = child.try_wait() {
-                // Drain a little stderr for the failure message.
-                let _ = status;
+                stderr_task.abort();
+                let tail = stderr_tail(&stderr_buf.lock().unwrap());
                 return Err(format!(
-                    "deck exited before becoming healthy (status: {status:?}); see stderr"
+                    "deck exited before becoming healthy (status: {status:?})\n\
+                     --- server stderr (last 30 lines) ---\n{tail}"
                 ));
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         let _ = child.kill();
-        Err(format!("deck did not pass /healthz within 10 s at {base}"))
+        // The kill closes the write end of the pipe; the drain task ends
+        // and flushes its last bytes.
+        let _ = stderr_task.await;
+        let tail = stderr_tail(&stderr_buf.lock().unwrap());
+        Err(format!(
+            "deck did not pass /healthz within 10 s at {base}\n\
+             --- server stderr (last 30 lines) ---\n{tail}"
+        ))
     }
 }
 
@@ -114,10 +179,22 @@ impl Drop for Server {
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// Open the WS endpoint (optionally with an access token).
+///
+/// `base` is an http(s) URL; the endpoint itself is a WebSocket, so the
+/// scheme is converted (http→ws, https→wss) — connect_async rejects
+/// http-scheme URLs outright.
 async fn ws_connect(base: &str, access_token: Option<&str>) -> Result<Ws, String> {
+    let ws_base = base
+        .strip_prefix("https://")
+        .map(|rest| format!("wss://{rest}"))
+        .or_else(|| {
+            base.strip_prefix("http://")
+                .map(|rest| format!("ws://{rest}"))
+        })
+        .unwrap_or_else(|| base.to_string());
     let url = match access_token {
-        Some(t) => format!("{base}/ws?access_token={t}"),
-        None => format!("{base}/ws"),
+        Some(t) => format!("{ws_base}/ws?access_token={t}"),
+        None => format!("{ws_base}/ws"),
     };
     let (ws, _resp) = connect_async(&url)
         .await
@@ -145,6 +222,42 @@ async fn ws_recv_json(ws: &mut Ws) -> Result<serde_json::Value, String> {
             return serde_json::from_str(t.as_str()).map_err(|e| format!("bad json: {e}"));
         }
     }
+}
+
+/// Read frames until the `join_ok` for `channel_id` arrives, skipping the
+/// ephemeral frames that may interleave: a join's OWN presence event is
+/// broadcast to everyone (including the joiner, per the WS protocol docs)
+/// and is routed through the hub, so a previous join's presence can land
+/// before this join's join_ok. The protocol never promises join_ok is the
+/// immediate next frame — only that it arrives.
+async fn ws_recv_join_ok(ws: &mut Ws, channel_id: &str) -> Result<serde_json::Value, String> {
+    for _ in 0..16 {
+        let v = ws_recv_json(ws).await?;
+        if v.get("type").and_then(|t| t.as_str()) == Some("join_ok") {
+            assert_eq!(
+                v.get("channel_id").and_then(|c| c.as_str()),
+                Some(channel_id),
+                "join_ok must name the joined channel"
+            );
+            return Ok(v);
+        }
+        // presence / typing / other ephemerals are not the ack we want.
+    }
+    Err("no join_ok frame within 16 reads".to_string())
+}
+
+/// Read frames until a frame whose `type` equals `want_type` arrives,
+/// skipping the ephemerals that may interleave (the same reason
+/// `ws_recv_join_ok` drains: an earlier join's presence can still be in
+/// the hub outbox when this frame is sent).
+async fn ws_recv_type(ws: &mut Ws, want_type: &str) -> Result<serde_json::Value, String> {
+    for _ in 0..16 {
+        let v = ws_recv_json(ws).await?;
+        if v.get("type").and_then(|t| t.as_str()) == Some(want_type) {
+            return Ok(v);
+        }
+    }
+    Err(format!("no {want_type} frame within 16 reads"))
 }
 
 async fn register(
@@ -246,11 +359,19 @@ async fn ws_read_many(ws: &mut Ws, n: usize, window: Duration) -> Vec<serde_json
 /// resume replay on a fresh connection -> REST listing.
 #[tokio::test]
 async fn gateway_roundtrip() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
-    let server = match Server::spawn(&pg).await {
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
+    // Admin bootstrap: the duplicate-channel check below needs a REAL team
+    // (UNIQUE(team_id, name) only bites inside a team — core channels have
+    // team_id NULL and NULLs are distinct in that index, so two core
+    // channels may share a name by design).
+    let admin_email = format!("rt-admin-{}@example.com", Uuid::new_v4());
+    let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
     };
@@ -258,6 +379,10 @@ async fn gateway_roundtrip() {
     let client = reqwest::Client::new();
 
     // --- register (bootstrap) -------------------------------------------------
+    let (admin_access, _, admin_user) = register(&client, &base, &admin_email, "correct-horse-9")
+        .await
+        .expect("bootstrap admin registers");
+    let admin_id = admin_user["id"].as_str().unwrap().to_string();
     let email = format!("it-{}@example.com", Uuid::new_v4());
     let (access, _refresh, user) = register(&client, &base, &email, "correct-horse-9")
         .await
@@ -287,12 +412,30 @@ async fn gateway_roundtrip() {
     let none = client.get(format!("{base}/me")).send().await.unwrap();
     assert_eq!(none.status(), 401, "missing header rejected");
 
-    // --- channels: create + duplicate ----------------------------------------
+    // --- channels: create + duplicate (inside a real team) --------------------
+    let team_name = format!("it-team-{}", Uuid::new_v4());
+    let r = client
+        .post(format!("{base}/admin/teams"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "name": team_name, "member_ids": [admin_id] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "team created");
+    let team_id = r.json::<serde_json::Value>().await.unwrap()["team"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
     let ch_name = format!("it-{}", Uuid::new_v4());
     let r = client
         .post(format!("{base}/channels"))
         .bearer_auth(&access)
-        .json(&serde_json::json!({ "name": ch_name, "topic": Some("integration") }))
+        .json(&serde_json::json!({
+            "name": ch_name,
+            "topic": Some("integration"),
+            "team_id": team_id
+        }))
         .send()
         .await
         .unwrap();
@@ -303,7 +446,7 @@ async fn gateway_roundtrip() {
     let dup = client
         .post(format!("{base}/channels"))
         .bearer_auth(&access)
-        .json(&serde_json::json!({ "name": ch_name }))
+        .json(&serde_json::json!({ "name": ch_name, "team_id": team_id }))
         .send()
         .await
         .unwrap();
@@ -352,16 +495,23 @@ async fn gateway_roundtrip() {
     )
     .await
     .unwrap();
-    assert_eq!(ws_recv_json(&mut ws).await.unwrap()["type"], "join_ok");
+    // The first join's own presence event (broadcast to everyone, including
+    // the joiner) can be in flight via the hub: drain until this join's ack.
+    ws_recv_join_ok(&mut ws, &general_id)
+        .await
+        .expect("second join acked");
 
-    // Malformed JSON -> error frame, connection continues.
+    // Malformed JSON -> error frame, connection continues. The previous
+    // join's presence event can still be in flight (hub outbox), so drain
+    // until the actual error frame rather than assuming it is next.
     ws.send(tokio_tungstenite::tungstenite::Message::text(
         "not json at all",
     ))
     .await
     .unwrap();
-    let errf = ws_recv_json(&mut ws).await.unwrap();
-    assert_eq!(errf["type"], "error");
+    ws_recv_type(&mut ws, "error")
+        .await
+        .expect("error frame after malformed");
 
     // --- POST message 1: INSERT-then-broadcast --------------------------------
     let r = client
@@ -376,8 +526,12 @@ async fn gateway_roundtrip() {
     assert_eq!(m1["message"]["seq"], 1, "first message gets seq 1");
     let m1_id = m1["message"]["id"].as_str().unwrap().to_string();
 
-    let env1 = ws_recv_json(&mut ws).await.unwrap();
-    assert_eq!(env1["type"], "message");
+    // The join's own presence event can still be in the hub outbox, so
+    // drain until the actual message envelope (same race as the error
+    // frame above).
+    let env1 = ws_recv_type(&mut ws, "message")
+        .await
+        .expect("message envelope for seq 1");
     assert_eq!(env1["channel_id"], channel_id);
     assert_eq!(env1["seq"], 1, "envelope carries the durable seq");
     assert!(env1["ts_ms"].as_i64().unwrap() > 0);
@@ -439,6 +593,10 @@ async fn gateway_roundtrip() {
     assert_eq!(e.status(), 403, "non-members cannot post");
 
     // --- REST listing (resume shape) ------------------------------------------
+    // C4: the main list EXCLUDES thread replies — seq 2 is a reply to seq 1,
+    // so since=1 returns nothing; since=0 returns the single top-level
+    // message. (Replies are served by the thread-pane endpoint; the WS
+    // replay section below still sees both messages, as designed.)
     let g: serde_json::Value = client
         .get(format!(
             "{base}/channels/{channel_id}/messages?since=1&limit=100"
@@ -451,9 +609,30 @@ async fn gateway_roundtrip() {
         .await
         .unwrap();
     let msgs = g["messages"].as_array().unwrap();
-    assert_eq!(msgs.len(), 1, "since=1 returns only seq>1");
-    assert_eq!(msgs[0]["seq"], 2);
+    assert!(
+        msgs.is_empty(),
+        "main list excludes thread replies, got {g}"
+    );
     assert_eq!(g["next_before"], serde_json::Value::Null);
+
+    let g0: serde_json::Value = client
+        .get(format!(
+            "{base}/channels/{channel_id}/messages?since=0&limit=100"
+        ))
+        .bearer_auth(&access)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let msgs0 = g0["messages"].as_array().unwrap();
+    assert_eq!(msgs0.len(), 1, "since=0 returns the top-level message only");
+    assert_eq!(msgs0[0]["seq"], 1);
+    assert_eq!(
+        msgs0[0]["thread_reply_count"], 1,
+        "root carries its reply count"
+    );
 
     // --- resume protocol on a FRESH connection --------------------------------
     let mut ws2 = ws_connect(&base, Some(&access)).await.expect("second ws");
@@ -529,16 +708,20 @@ async fn gateway_roundtrip() {
         .await
         .unwrap();
     assert_eq!(dead.status(), 401, "revoked access token is rejected");
+    it_common::drop_test_db(&pg).await;
 }
 
 /// Auth flows: login, refresh rotation with family replay detection,
 /// duplicate registration, bearer edge cases.
 #[tokio::test]
 async fn auth_refresh_flows() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -669,6 +852,7 @@ async fn auth_refresh_flows() {
     assert!(text.contains("deck_messages_published_total"));
     assert!(text.contains("deck_resume_gaps_total"));
     assert!(text.contains("deck_connections_active"));
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C4: threads, reactions, read markers, channel-list unread fields.
@@ -676,10 +860,13 @@ async fn auth_refresh_flows() {
 /// step created).
 #[tokio::test]
 async fn c4_threads_reactions_read_markers() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -1047,16 +1234,20 @@ async fn c4_threads_reactions_read_markers() {
         .await
         .unwrap();
     assert_eq!(e.status(), 403, "non-members cannot set read markers");
+    it_common::drop_test_db(&pg).await;
 }
 
 /// User directory: GET /users lists the registered user when authenticated
 /// (the web shell resolves message authors against it) and 401s otherwise.
 #[tokio::test]
 async fn users_directory() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -1091,16 +1282,20 @@ async fn users_directory() {
         mine["display_name"], "It User",
         "directory carries display names"
     );
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C5: file attachments — sha256 dedup, message attachment linkage,
 /// streaming download (both credential paths), and the size cap.
 #[tokio::test]
 async fn c5_files_upload_dedup_and_messages() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
 
     // Per-test content dir under the OS temp dir (unique, cleaned up at the
     // end): the server derives the on-disk layout from sha256 beneath it.
@@ -1120,6 +1315,8 @@ async fn c5_files_upload_dedup_and_messages() {
     };
     let base = format!("http://127.0.0.1:{}", server.port);
     let client = reqwest::Client::new();
+    // Pool for the size-cap override (see the cap section below).
+    let pool = sqlx::PgPool::connect(&pg).await.expect("pool for settings");
 
     let email = format!("c5-{}@example.com", Uuid::new_v4());
     let (access, _, _) = register(&client, &base, &email, "correct-horse-9")
@@ -1329,6 +1526,14 @@ async fn c5_files_upload_dedup_and_messages() {
     // Cap is 1 MiB on this server: one byte over is rejected mid-stream, with
     // no partial row (insert happens only after a full stream) and no stray
     // content object or temp file on disk.
+    //
+    // The cap is the company-settings row (the C6 runtime override); the
+    // env value is only the fallback for when the row is missing — and the
+    // migration always seeds the row. So the test sets it through the row.
+    sqlx::query("UPDATE company_settings SET max_upload_mb = 1 WHERE id = 1")
+        .execute(&pool)
+        .await
+        .expect("cap row set");
     let over: Vec<u8> = vec![7u8; 1024 * 1024 + 1];
     let r = upload(over, None, None).await;
     assert_eq!(r.status(), 413, "oversized upload rejected");
@@ -1341,6 +1546,7 @@ async fn c5_files_upload_dedup_and_messages() {
     drop(server);
     // Clean up the per-test content dir.
     let _ = std::fs::remove_dir_all(&files_dir);
+    it_common::drop_test_db(&pg).await;
 }
 
 // ── C6: notifications + admin console ──────────────────────────────────────
@@ -1349,10 +1555,13 @@ async fn c5_files_upload_dedup_and_messages() {
 /// event for the mentioned member; the sender's socket and inbox stay clean.
 #[tokio::test]
 async fn c6_mention_notification_targets_only() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -1506,16 +1715,20 @@ async fn c6_mention_notification_targets_only() {
         inbox_b2["items"][0]["read_at"].is_string(),
         "read_at is set: {inbox_b2}"
     );
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C6: @channel reaches every member EXCEPT DND users (manual override) and
 /// members whose per-channel level is 'never'.
 #[tokio::test]
 async fn c6_all_mention_dnd_and_level_gates() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -1693,15 +1906,19 @@ async fn c6_all_mention_dnd_and_level_gates() {
         inbox_c["unread_total"], 1,
         "C has the @channel row: {inbox_c}"
     );
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C6: settings validation (HH:MM), @here routing, and mark-all-read.
 #[tokio::test]
 async fn c6_settings_validation_and_mark_all_read() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -1850,6 +2067,7 @@ async fn c6_settings_validation_and_mark_all_read() {
         inbox_b2["items"][0]["read_at"].is_string(),
         "read_at is set: {inbox_b2}"
     );
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C6: the admin console — bootstrap role, endpoint gating, invite +
@@ -1857,10 +2075,13 @@ async fn c6_settings_validation_and_mark_all_read() {
 /// last-active-admin guard.
 #[tokio::test]
 async fn c6_admin_console_flows() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let admin_email = format!("c6-{}@example.com", Uuid::new_v4());
     let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
         Ok(s) => s,
@@ -1929,7 +2150,7 @@ async fn c6_admin_console_flows() {
         .post(format!("{base}/auth/register"))
         .json(&serde_json::json!({
             "email": format!("c6-{}@example.com", Uuid::new_v4()),
-            "password": "***",
+            "password": "correct-horse-9",
             "display_name": "Gated"
         }))
         .send()
@@ -2003,7 +2224,7 @@ async fn c6_admin_console_flows() {
         .bearer_auth(&inv_access)
         .json(&serde_json::json!({
             "current_password": temp_password,
-            "new_password": "***"
+            "new_password": "correct-horse-9"
         }))
         .send()
         .await
@@ -2017,8 +2238,8 @@ async fn c6_admin_console_flows() {
         .post(format!("{base}/me/password"))
         .bearer_auth(&inv_access2)
         .json(&serde_json::json!({
-            "current_password": "***",
-            "new_password": "***"
+            "current_password": "definitely-wrong-9",
+            "new_password": "correct-horse-9"
         }))
         .send()
         .await
@@ -2133,14 +2354,10 @@ async fn c6_admin_console_flows() {
         .await
         .unwrap();
     assert_eq!(r.status(), 200, "promote ok");
-    let r = client
-        .post(format!("{base}/admin/users/{admin_id}/role"))
-        .bearer_auth(&admin_access)
-        .json(&serde_json::json!({ "role": "member" }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(r.status(), 200, "demote ok once another admin exists");
+    // The unknown-role check must run while the caller is still an admin:
+    // after the self-demotion below the caller is a member, and the admin
+    // gate rejects the request with 403 before the role value is ever
+    // validated (verified: a member caller gets 400 for a valid role too).
     let r = client
         .post(format!("{base}/admin/users/{member_id}/role"))
         .bearer_auth(&admin_access)
@@ -2149,6 +2366,15 @@ async fn c6_admin_console_flows() {
         .await
         .unwrap();
     assert_eq!(r.status(), 400, "unknown role rejected");
+    let r = client
+        .post(format!("{base}/admin/users/{admin_id}/role"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({ "role": "member" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "demote ok once another admin exists");
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C6: deactivation kills logins, revokes the access token, and force-closes
@@ -2156,10 +2382,13 @@ async fn c6_admin_console_flows() {
 /// admin cannot be deactivated.
 #[tokio::test]
 async fn c6_deactivate_revokes_and_closes_ws() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let admin_email = format!("c6-{}@example.com", Uuid::new_v4());
     let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
         Ok(s) => s,
@@ -2239,7 +2468,7 @@ async fn c6_deactivate_revokes_and_closes_ws() {
     // Login and the access token are dead.
     let l = client
         .post(format!("{base}/auth/login"))
-        .json(&serde_json::json!({ "email": x_email, "password": "***" }))
+        .json(&serde_json::json!({ "email": x_email, "password": "correct-horse-9" }))
         .send()
         .await
         .unwrap();
@@ -2262,7 +2491,7 @@ async fn c6_deactivate_revokes_and_closes_ws() {
     assert_eq!(r.status(), 204, "enable ok");
     let l = client
         .post(format!("{base}/auth/login"))
-        .json(&serde_json::json!({ "email": x_email, "password": "***" }))
+        .json(&serde_json::json!({ "email": x_email, "password": "correct-horse-9" }))
         .send()
         .await
         .unwrap();
@@ -2276,6 +2505,7 @@ async fn c6_deactivate_revokes_and_closes_ws() {
         .await
         .unwrap();
     assert_eq!(r.status(), 409, "cannot deactivate the last active admin");
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C7a: with every SSO provider OFF (no DECK_OIDC_*/DECK_LDAP_*/DECK_SCIM_TOKEN
@@ -2283,10 +2513,13 @@ async fn c6_deactivate_revokes_and_closes_ws() {
 /// /auth/sso/methods reports only password.
 #[tokio::test]
 async fn c7a_sso_off_routes_and_methods() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -2334,6 +2567,7 @@ async fn c7a_sso_off_routes_and_methods() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404, "scim tree 404s without DECK_SCIM_TOKEN");
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C7a: the SCIM v2 Users lifecycle — create/list/get/dup-409/PATCH-
@@ -2342,10 +2576,13 @@ async fn c7a_sso_off_routes_and_methods() {
 /// is checked BEFORE any provider contact, so a fake issuer is safe).
 #[tokio::test]
 async fn c7a_scim_lifecycle_and_oidc_guards() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     // SCIM on with a test-only token; OIDC "configured" with a well-formed
     // but unreachable issuer (validates startup; no request in this test
     // actually reaches the provider). LDAP stays off.
@@ -2399,7 +2636,7 @@ async fn c7a_scim_lifecycle_and_oidc_guards() {
     // error body (not the Deck API error shape).
     for (headers, label) in [
         (Vec::new(), "missing token"),
-        (vec![("Authorization", "Bearer wrong-token")], "wrong token"),
+        (vec![("authorization", "Bearer wrong-token")], "wrong token"),
     ] {
         let r = client
             .get(format!("{base}/scim/v2/Users"))
@@ -2585,11 +2822,12 @@ async fn c7a_scim_lifecycle_and_oidc_guards() {
     assert_eq!(r.status(), 200);
     let v: serde_json::Value = r.json().await.unwrap();
     assert_eq!(v["active"], true, "re-enabled");
+    it_common::drop_test_db(&pg).await;
 }
 
 /// Count rows of a single message by id (C7b retention assertions).
 async fn message_count(pool: &sqlx::PgPool, msg_id: &str) -> i64 {
-    let (n,): (i64,) = sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1")
+    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1")
         .bind(msg_id)
         .fetch_one(pool)
         .await
@@ -2661,11 +2899,17 @@ fn parse_csv_row(line: &str) -> Vec<String> {
 /// writes retention.purged; NULL policy is a no-op (keep-forever default).
 #[tokio::test]
 async fn c7b_audit_log_and_retention() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
-    let server = match Server::spawn(&pg).await {
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
+    // The audit flows below (invite, settings, audit list/export) require a
+    // real admin — bootstrap the admin via DECK_ADMIN_EMAIL.
+    let admin_email = format!("c7b-admin-{}@example.com", Uuid::new_v4());
+    let server = match Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)]).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
     };
@@ -2678,7 +2922,6 @@ async fn c7b_audit_log_and_retention() {
         .expect("test pg url connects");
 
     // ── audit write points ─────────────────────────────────────────────
-    let admin_email = format!("c7b-admin-{}@example.com", Uuid::new_v4());
     let (access, _refresh, admin_user) =
         register(&client, &base, &admin_email, "c7b-admin-pass-01")
             .await
@@ -2692,7 +2935,7 @@ async fn c7b_audit_log_and_retention() {
     // known actor.
     let r = client
         .post(format!("{base}/auth/login"))
-        .json(&serde_json::json!({ "email": admin_email, "password": "***" }))
+        .json(&serde_json::json!({ "email": admin_email, "password": "wrong-c7b-pass-01" }))
         .send()
         .await
         .unwrap();
@@ -2702,7 +2945,7 @@ async fn c7b_audit_log_and_retention() {
     let phantom_email = format!("c7b-phantom-{}@example.com", Uuid::new_v4());
     let r = client
         .post(format!("{base}/auth/login"))
-        .json(&serde_json::json!({ "email": phantom_email, "password": "***" }))
+        .json(&serde_json::json!({ "email": phantom_email, "password": "wrong-c7b-pass-01" }))
         .send()
         .await
         .unwrap();
@@ -2710,7 +2953,7 @@ async fn c7b_audit_log_and_retention() {
     // Correct login -> auth.login.
     let r = client
         .post(format!("{base}/auth/login"))
-        .json(&serde_json::json!({ "email": admin_email, "password": "***" }))
+        .json(&serde_json::json!({ "email": admin_email, "password": "c7b-admin-pass-01" }))
         .send()
         .await
         .unwrap();
@@ -2888,7 +3131,7 @@ async fn c7b_audit_log_and_retention() {
     // with a comma — exercising the RFC4180 quoting path. registration_open
     // is left alone so parallel tests can register freely; both touched
     // fields are restored afterwards.
-    let (orig_mb,): (i32,) =
+    let orig_mb: i32 =
         sqlx::query_scalar("SELECT max_upload_mb FROM company_settings WHERE id = 1")
             .fetch_one(&pool)
             .await
@@ -2902,12 +3145,11 @@ async fn c7b_audit_log_and_retention() {
         .unwrap();
     assert_eq!(r.status(), 200, "settings PUT 200");
 
-    let n_rows: (i64,) =
-        sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE actor_id = $1")
-            .bind(admin_id)
-            .fetch_one(&pool)
-            .await
-            .expect("export row count");
+    let n_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM audit_events WHERE actor_id = $1")
+        .bind(admin_id)
+        .fetch_one(&pool)
+        .await
+        .expect("export row count");
     let r = client
         .get(format!("{base}/admin/audit/export?actor_id={admin_id}"))
         .bearer_auth(&access)
@@ -2931,11 +3173,13 @@ async fn c7b_audit_log_and_retention() {
     );
     assert_eq!(
         lines.len(),
-        n_rows.0 as usize + 1,
+        n_rows as usize + 1,
         "header + one row per audit event"
     );
-    // The settings row's meta contains a comma -> quoted cell that
-    // round-trips back to the compact JSON.
+    // The settings row's meta contains a comma (and quote chars), so the
+    // RAW line must carry it RFC4180-quoted: wrapped in quotes with inner
+    // quotes doubled. `parse_csv_row` has already stripped that escaping
+    // from `cells`, so the quoting is checked against the raw line.
     let settings_line = lines
         .iter()
         .find(|l| l.contains("admin.settings_changed"))
@@ -2943,13 +3187,13 @@ async fn c7b_audit_log_and_retention() {
     let cells = parse_csv_row(settings_line);
     assert_eq!(cells.len(), 8, "8 columns on the settings row");
     let meta_cell = &cells[7];
+    let raw_quoted = format!("\"{}\"", meta_cell.replace('"', "\"\""));
     assert!(
-        meta_cell.starts_with('"') && meta_cell.ends_with('"'),
-        "comma-bearing meta is quoted, got {meta_cell}"
+        settings_line.contains(&raw_quoted),
+        "comma-bearing meta must be quoted in the raw line, got: {settings_line}"
     );
-    let unquoted = meta_cell[1..meta_cell.len() - 1].replace("\"\"", "\"");
     let meta_val: serde_json::Value =
-        serde_json::from_str(&unquoted).expect("meta cell is compact JSON");
+        serde_json::from_str(meta_cell).expect("meta cell is compact JSON");
     let fields: Vec<&str> = meta_val["fields"]
         .as_array()
         .expect("fields array")
@@ -2970,17 +3214,20 @@ async fn c7b_audit_log_and_retention() {
     .await
     .expect("retention channel");
     // Three backdated messages (now-2d / now-1h / now) with distinct seqs.
+    // Timestamps are computed in Rust — SQL expressions cannot ride in a
+    // bound parameter.
     let old_id = Uuid::new_v4().simple().to_string();
     let mid_id = Uuid::new_v4().simple().to_string();
     let new_id = Uuid::new_v4().simple().to_string();
+    let now = chrono::Utc::now();
     for (id, seq, ts) in [
-        (&old_id, 1i64, "now() - interval '2 days'"),
-        (&mid_id, 2i64, "now() - interval '1 hour'"),
-        (&new_id, 3i64, "now()"),
+        (&old_id, 1i64, now - chrono::TimeDelta::days(2)),
+        (&mid_id, 2i64, now - chrono::TimeDelta::hours(1)),
+        (&new_id, 3i64, now),
     ] {
         sqlx::query(
             "INSERT INTO messages (id, channel_id, seq, user_id, body, created_at)
-             VALUES ($1, $2, $3, $4, 'c7b retention probe', $5::timestamptz)",
+             VALUES ($1, $2, $3, $4, 'c7b retention probe', $5)",
         )
         .bind(id)
         .bind(channel_id)
@@ -3066,6 +3313,7 @@ async fn c7b_audit_log_and_retention() {
         None,
         "NULL policy (keep-forever default) is a no-op"
     );
+    it_common::drop_test_db(&pg).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -3079,10 +3327,13 @@ async fn c7b_audit_log_and_retention() {
 /// (bell row + live WS user-lane frame), and the digest section.
 #[tokio::test]
 async fn c8a_request_queue() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let pool = sqlx::PgPool::connect(&pg)
         .await
         .expect("direct pool for row assertions");
@@ -3557,6 +3808,7 @@ async fn c8a_request_queue() {
     assert!(idx_bug < idx_dark, "higher-voted request ranks first");
     assert!(body.contains("- [3] Crash on export (#bug)"));
     assert!(body.contains("- [1] Dark mode — The UI is very bright. (#feature)"));
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C8b: channel export (JSON/Markdown, member-gated, 50k cap) + channel
@@ -3566,10 +3818,13 @@ async fn c8a_request_queue() {
 /// scope to the message ids created in THIS run.
 #[tokio::test]
 async fn c8b_export_pins_bookmarks() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let pool = sqlx::PgPool::connect(&pg)
         .await
         .expect("direct pool for row assertions");
@@ -3638,7 +3893,8 @@ async fn c8b_export_pins_bookmarks() {
         .unwrap();
     assert_eq!(r.status(), 201, "A posts the only message");
     let msg: serde_json::Value = r.json().await.unwrap();
-    let message_id = msg["id"].as_str().unwrap().to_string();
+    // POST /messages wraps the created message in {"message": ...}.
+    let message_id = msg["message"]["id"].as_str().unwrap().to_string();
 
     // ── export: non-member 403 (ensure_member convention) ───────────────
     let r = client
@@ -3781,7 +4037,7 @@ async fn c8b_export_pins_bookmarks() {
         .unwrap();
     assert_eq!(r.status(), 201, "B posts in general");
     let gmsg: serde_json::Value = r.json().await.unwrap();
-    let general_msg_id = gmsg["id"].as_str().unwrap().to_string();
+    let general_msg_id = gmsg["message"]["id"].as_str().unwrap().to_string();
     let r = client
         .post(format!(
             "{base}/channels/{channel_id}/pins/{general_msg_id}"
@@ -4064,6 +4320,7 @@ async fn c8b_export_pins_bookmarks() {
         doc["message_count"], 1,
         "history is unchanged by pins/bookmarks"
     );
+    it_common::drop_test_db(&pg).await;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -4080,10 +4337,13 @@ async fn c8b_export_pins_bookmarks() {
 /// revocation kills the token.
 #[tokio::test]
 async fn c9_bot_api_and_reminders() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let pool = sqlx::PgPool::connect(&pg)
         .await
         .expect("direct pool for row assertions");
@@ -4421,12 +4681,32 @@ async fn c9_bot_api_and_reminders() {
         .unwrap();
     assert_eq!(e.status(), 403, "non-members cannot run commands");
 
-    // Drop-on-leave fixture: the human schedules in their own channel, then
-    // leaves it — the due reminder must be dropped, not posted.
+    // Drop-on-leave fixture: the human schedules in a team channel of
+    // theirs, then leaves it — the due reminder must be dropped, not
+    // posted. (The fixture MUST be a team channel: company-wide channels
+    // cannot be left — leave is 409 for them, Slack-style.)
+    let r = client
+        .post(format!("{base}/admin/teams"))
+        .bearer_auth(&admin_access)
+        .json(&serde_json::json!({
+            "name": format!("c9-team-{}", Uuid::new_v4()),
+            "member_ids": [human_uuid]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201, "drop-fixture team created");
+    let team_id = r.json::<serde_json::Value>().await.unwrap()["team"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
     let r = client
         .post(format!("{base}/channels"))
         .bearer_auth(&human_access)
-        .json(&serde_json::json!({ "name": format!("c9-{}", Uuid::new_v4()) }))
+        .json(&serde_json::json!({
+            "name": format!("c9-{}", Uuid::new_v4()),
+            "team_id": team_id
+        }))
         .send()
         .await
         .unwrap();
@@ -4638,6 +4918,7 @@ async fn c9_bot_api_and_reminders() {
         .find(|b| b["id"] == bot_token_id)
         .unwrap();
     assert!(mine["revoked_at"].is_string(), "revoked_at set: {mine}");
+    it_common::drop_test_db(&pg).await;
 }
 
 // ── C10a: Web Push (VAPID) ─────────────────────────────────────────────────
@@ -4673,8 +4954,11 @@ async fn sub_count(pg: &str, user_id: &str) -> i64 {
     let pool = sqlx::postgres::PgPool::connect(pg)
         .await
         .expect("test: direct pool for row counts");
+    // push_subscriptions.user_id is a UUID column — bind a parsed Uuid,
+    // not a &str (postgres has no uuid = text operator).
+    let uid = Uuid::parse_str(user_id).expect("user id is a uuid");
     sqlx::query_scalar("SELECT count(*)::int8 FROM push_subscriptions WHERE user_id = $1")
-        .bind(user_id)
+        .bind(uid)
         .fetch_one(&pool)
         .await
         .expect("test: count query")
@@ -4691,10 +4975,13 @@ async fn sub_count(pg: &str, user_id: &str) -> i64 {
 /// builder are unit-tested in `push.rs`.
 #[tokio::test]
 async fn push_subscription_lifecycle() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let (vapid_private, vapid_public) = gen_vapid();
     // example.com is the public-repo-safe placeholder domain.
     let extra_env = vec![
@@ -4840,6 +5127,7 @@ async fn push_subscription_lifecycle() {
         .unwrap();
     assert_eq!(resp.status(), 200);
     assert_eq!(sub_count(&pg, &user2_id).await, 1, "other users unaffected");
+    it_common::drop_test_db(&pg).await;
 }
 
 /// Disabled mode: with NO VAPID key configured, all three push endpoints
@@ -4847,10 +5135,13 @@ async fn push_subscription_lifecycle() {
 /// opt-in) and nothing is stored.
 #[tokio::test]
 async fn push_disabled_mode() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = match Server::spawn(&pg).await {
         Ok(s) => s,
         Err(e) => panic!("test server failed: {e}"),
@@ -4903,6 +5194,7 @@ async fn push_disabled_mode() {
         0,
         "disabled mode stores nothing"
     );
+    it_common::drop_test_db(&pg).await;
 }
 
 /// C11: voice huddles.
@@ -4938,10 +5230,13 @@ fn jwt_payload(token: &str) -> serde_json::Value {
 
 #[tokio::test]
 async fn huddle_disabled_mode() {
-    let Some(pg_url) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg_url = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let server = Server::spawn(&pg_url)
         .await
         .expect("spawn deck (voice unconfigured by default)");
@@ -4986,7 +5281,8 @@ async fn huddle_disabled_mode() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 201);
-    let channel_id = resp.json::<serde_json::Value>().await.unwrap()["id"]
+    // create_channel wraps its response in {"channel": ...}.
+    let channel_id = resp.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -5003,14 +5299,18 @@ async fn huddle_disabled_mode() {
     );
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["error"].as_str().unwrap(), "voice disabled");
+    it_common::drop_test_db(&pg_url).await;
 }
 
 #[tokio::test]
 async fn huddle_token_enabled() {
-    let Some(pg_url) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg_url = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     // A second server with FAKE LiveKit credentials — no LiveKit server is
     // needed: token issuance signs HS256 locally.
     let server = Server::spawn_with_env(
@@ -5055,7 +5355,8 @@ async fn huddle_token_enabled() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 201);
-    let channel_id = resp.json::<serde_json::Value>().await.unwrap()["id"]
+    // create_channel wraps its response in {"channel": ...}.
+    let channel_id = resp.json::<serde_json::Value>().await.unwrap()["channel"]["id"]
         .as_str()
         .unwrap()
         .to_string();
@@ -5121,6 +5422,7 @@ async fn huddle_token_enabled() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 404);
+    it_common::drop_test_db(&pg_url).await;
 }
 
 // ── C12b: analytics (admin, read-only) ───────────────────────────────────
@@ -5251,10 +5553,13 @@ async fn analytics_baseline(pool: &sqlx::PgPool) -> AnalyticsBaseline {
 /// counts. Offline-safe: no LiveKit/SMTP/network — just the API + test DB.
 #[tokio::test]
 async fn c12b_analytics_admin_only_and_exact() {
-    let Some(pg) = test_pg_url() else {
+    let Some(_pg_env) = test_pg_url() else {
         skip_note();
         return;
     };
+    let pg = it_common::fresh_test_db()
+        .await
+        .expect("fresh per-test database");
     let admin_email = format!("c12b-admin-{}@example.com", Uuid::new_v4());
     let server = Server::spawn_with_env(&pg, &[("DECK_ADMIN_EMAIL", &admin_email)])
         .await
@@ -5262,6 +5567,20 @@ async fn c12b_analytics_admin_only_and_exact() {
     let base = format!("http://127.0.0.1:{}", server.port);
     let client = reqwest::Client::new();
     let pool = sqlx::PgPool::connect(&pg).await.expect("pool for seeding");
+
+    // Baseline BEFORE any fixture (users/channels/messages): the overview
+    // asserts exact deltas over this, and the activity assert compares the
+    // series sum against the pre-seed window sum + the 6 seeded messages.
+    // A post-seed baseline already includes the seeded rows, which would
+    // break every delta on every retry.
+    let pre = analytics_baseline(&pool).await;
+    let pre_start = chrono::Utc::now().date_naive() - chrono::TimeDelta::days(29);
+    let pre_window_sum: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM messages WHERE created_at >= $1")
+            .bind(midnight_utc(pre_start))
+            .fetch_one(&pool)
+            .await
+            .expect("pre-seed window sum");
 
     // Bootstrap admin + one plain member (fresh accounts, so they are new to
     // the 30d new-user / active-user sets).
@@ -5273,22 +5592,20 @@ async fn c12b_analytics_admin_only_and_exact() {
         .await
         .expect("member registers");
 
-    let admin_id: String =
-        sqlx::query_scalar("SELECT id::text FROM users WHERE lower(email) = lower($1)")
-            .bind(&admin_email)
-            .fetch_one(&pool)
-            .await
-            .expect("admin id");
-    let member_id: String =
-        sqlx::query_scalar("SELECT id::text FROM users WHERE lower(email) = lower($1)")
-            .bind(&member_email)
-            .fetch_one(&pool)
-            .await
-            .expect("member id");
+    let admin_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
+        .bind(&admin_email)
+        .fetch_one(&pool)
+        .await
+        .expect("admin id");
+    let member_id: Uuid = sqlx::query_scalar("SELECT id FROM users WHERE lower(email) = lower($1)")
+        .bind(&member_email)
+        .fetch_one(&pool)
+        .await
+        .expect("member id");
 
     // A private channel owned by this test — isolated from parallel traffic.
-    let channel_id: String = sqlx::query_scalar(
-        "INSERT INTO channels (name, is_private) VALUES ($1, true) RETURNING id::text",
+    let channel_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO channels (name, is_private) VALUES ($1, true) RETURNING id",
     )
     .bind(format!("c12b-analytics-{}", Uuid::new_v4().as_simple()))
     .fetch_one(&pool)
@@ -5318,7 +5635,7 @@ async fn c12b_analytics_admin_only_and_exact() {
              VALUES ($1, $2, $3, $4, $5, $6)",
         )
         .bind(format!("{prefix}-{}", i))
-        .bind(&channel_id)
+        .bind(channel_id)
         .bind(i as i64 + 1)
         .bind(user_id)
         .bind("c12b analytics seed")
@@ -5328,11 +5645,12 @@ async fn c12b_analytics_admin_only_and_exact() {
         .expect("seed message");
     }
 
-    // Overview: exact deltas over the DB baseline (retry absorbs concurrent
-    // inserts from parallel tests between baseline read and endpoint read).
+    // Overview: exact deltas over the PRE-FIXTURE baseline (captured before
+    // this test's registers/channel/seed). The retry absorbs a UTC-midnight
+    // crossing between the baseline read and the endpoint read.
     let mut overview_ok = false;
     for _ in 0..5 {
-        let b = analytics_baseline(&pool).await;
+        let b = &pre;
         let resp = client
             .get(format!("{base}/admin/analytics/overview"))
             .bearer_auth(&admin_access)
@@ -5367,7 +5685,7 @@ async fn c12b_analytics_admin_only_and_exact() {
     let my_count: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM messages WHERE channel_id = $1 AND created_at >= $2",
     )
-    .bind(&channel_id)
+    .bind(channel_id)
     .bind(m29)
     .fetch_one(&pool)
     .await
@@ -5406,18 +5724,13 @@ async fn c12b_analytics_admin_only_and_exact() {
     );
 
     // Activity days=30: 30 ascending UTC days, today included, zero-filled
-    // sum == the DB 30d total + the 6 seeded messages (same window bounds).
+    // sum == the PRE-SEED 30d sum + the 6 seeded messages (same window
+    // bounds; the sum is captured before seeding because a post-seed count
+    // already includes them).
     let mut act_ok = false;
     for _ in 0..5 {
         let now = chrono::Utc::now();
         let start = now.date_naive() - chrono::TimeDelta::days(29);
-        let m_start = midnight_utc(start);
-        let db_sum: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM messages WHERE created_at >= $1")
-                .bind(m_start)
-                .fetch_one(&pool)
-                .await
-                .expect("db window sum");
         let resp = client
             .get(format!("{base}/admin/analytics/activity?days=30"))
             .bearer_auth(&admin_access)
@@ -5441,7 +5754,7 @@ async fn c12b_analytics_admin_only_and_exact() {
                 .iter()
                 .map(|p| p["messages"].as_i64().unwrap_or(-1))
                 .sum::<i64>()
-                == db_sum + 6;
+                == pre_window_sum + 6;
         if act_ok {
             break;
         }
@@ -5495,4 +5808,5 @@ async fn c12b_analytics_admin_only_and_exact() {
         401,
         "no token is rejected before the role check"
     );
+    it_common::drop_test_db(&pg).await;
 }

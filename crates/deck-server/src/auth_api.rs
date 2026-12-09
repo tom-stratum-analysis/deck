@@ -398,7 +398,18 @@ pub async fn refresh(
     let Some(user_id) = user_id else {
         return Err(ApiError::internal("rotated refresh token not found"));
     };
-    Ok(Json(token_response(&state, user_id).await?))
+    // Return the ROTATED token, not a freshly issued one: the response's
+    // refresh token must be exactly the row rotate_refresh just created,
+    // so a later replay revokes the whole family INCLUDING the token this
+    // response hands back (issue_refresh would start a new family and
+    // survive the replay revocation, defeating replay detection).
+    let access_token = state.sessions.issue(user_id);
+    let user = fetch_user(&state.pool, user_id).await?;
+    Ok(Json(TokenResponse {
+        access_token,
+        refresh_token: new_token,
+        user,
+    }))
 }
 
 /// POST /auth/logout — revoke the given access token (session map) and/or

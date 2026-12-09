@@ -186,10 +186,9 @@ pub(crate) fn user_from_token(state: &AppState, token: &str) -> Result<Uuid, Api
 /// 403 if the user is not a member.
 pub async fn ensure_member(pool: &PgPool, channel_id: Uuid, user_id: Uuid) -> Result<(), ApiError> {
     let (exists, members): (bool, i64) = sqlx::query_as(
-        "SELECT c.id IS NOT NULL, count(m.user_id)
-         FROM channels c
-         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.user_id = $2
-         WHERE c.id = $1",
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1),
+                (SELECT count(*) FROM channel_members
+                 WHERE channel_id = $1 AND user_id = $2)",
     )
     .bind(channel_id)
     .bind(user_id)
@@ -222,12 +221,10 @@ pub async fn ensure_member_or_bot(
     user_id: Uuid,
 ) -> Result<(), ApiError> {
     let (exists, members, is_bot): (bool, i64, bool) = sqlx::query_as(
-        "SELECT c.id IS NOT NULL,
-                count(m.user_id),
-                COALESCE((SELECT is_bot FROM users WHERE id = $2), false)
-         FROM channels c
-         LEFT JOIN channel_members m ON m.channel_id = c.id AND m.user_id = $2
-         WHERE c.id = $1",
+        "SELECT EXISTS(SELECT 1 FROM channels WHERE id = $1),
+                (SELECT count(*) FROM channel_members
+                 WHERE channel_id = $1 AND user_id = $2),
+                COALESCE((SELECT is_bot FROM users WHERE id = $2), false)",
     )
     .bind(channel_id)
     .bind(user_id)
@@ -635,12 +632,17 @@ pub async fn get_thread_replies(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let user_id = user_from_token(&state, &token)?;
     ensure_member(&state.pool, channel_id, user_id).await?;
-    let root_count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM messages WHERE id = $1 AND channel_id = $2")
-            .bind(&thread_id)
-            .bind(channel_id)
-            .fetch_one(&state.pool)
-            .await?;
+    // The thread id must be a ROOT message: threads are flat (replies
+    // cannot be threaded — the write path 400s on `validate_thread_root`),
+    // so a reply id is not a thread here and 404s like any unknown id.
+    let root_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM messages
+         WHERE id = $1 AND channel_id = $2 AND thread_root_id IS NULL",
+    )
+    .bind(&thread_id)
+    .bind(channel_id)
+    .fetch_one(&state.pool)
+    .await?;
     if root_count == 0 {
         return Err(ApiError::not_found("thread not found in this channel"));
     }
@@ -903,7 +905,6 @@ pub async fn post_read(
          VALUES ($1, $2, $3)
          ON CONFLICT (channel_id, user_id)
          DO UPDATE SET last_read_seq = GREATEST(last_read.last_read_seq, EXCLUDED.last_read_seq)
-         WHERE last_read.last_read_seq < EXCLUDED.last_read_seq
          RETURNING last_read_seq",
     )
     .bind(channel_id)

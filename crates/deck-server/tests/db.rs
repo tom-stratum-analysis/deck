@@ -5,10 +5,16 @@
 //! without a database. CI provides a Postgres service container and sets the
 //! variable (see .github/workflows/ci.yml).
 //!
-//! Note: deck-server is a binary-only crate (C0 shape), so these tests mirror
-//! the two-statement transaction of db::create_user_with_core_membership
-//! instead of calling the helper directly; the schema invariants they assert
-//! are the same ones the helper relies on.
+//! Hermetic: every test works against its own freshly created
+//! `deck_it_<uuid>` database (see it_common) and drops it when done.
+//!
+//! Note: these tests mirror the two-statement transaction of
+//! db::create_user_with_core_membership instead of calling the helper
+//! directly; the schema invariants they assert are the same ones the helper
+//! relies on.
+
+#[path = "it_common.rs"]
+mod it_common;
 
 use sqlx::{migrate, PgPool};
 use uuid::Uuid;
@@ -28,26 +34,18 @@ fn print_skip_note() {
     }
 }
 
-/// Test database URL from the environment; None means "skip this test".
-fn test_url() -> Option<String> {
-    let url = std::env::var("DECK_TEST_PG_URL").ok()?;
-    if url.is_empty() {
-        None
-    } else {
-        Some(url)
-    }
-}
-
-/// Connect for a test, or skip with a visible note.
-async fn connect() -> Option<PgPool> {
-    let Some(url) = test_url() else {
+/// Connect a pool to a fresh per-test database (no other test can share or
+/// contaminate its state), or skip with a visible note. Returns the pool
+/// and the database URL (the caller drops the database at test end).
+async fn connect() -> Option<(PgPool, String)> {
+    let Ok(url) = it_common::fresh_test_db().await else {
         eprintln!(
             "SKIPPED: DECK_TEST_PG_URL not set — db integration tests need a Postgres instance"
         );
         return None;
     };
     match PgPool::connect(&url).await {
-        Ok(pool) => Some(pool),
+        Ok(pool) => Some((pool, url)),
         Err(e) => {
             eprintln!("SKIPPED: cannot connect to test database: {e}");
             None
@@ -86,7 +84,7 @@ async fn create_user_with_core_membership(pool: &PgPool, email: &str) -> Uuid {
 
 #[tokio::test]
 async fn migrations_run_and_core_membership_is_immutable() {
-    let Some(pool) = connect().await else {
+    let Some((pool, db_url)) = connect().await else {
         return;
     };
     migrated(&pool).await;
@@ -129,11 +127,12 @@ async fn migrations_run_and_core_membership_is_immutable() {
     );
 
     pool.close().await;
+    it_common::drop_test_db(&db_url).await;
 }
 
 #[tokio::test]
 async fn next_channel_seq_is_safe_under_concurrency() {
-    let Some(pool) = connect().await else {
+    let Some((pool, db_url)) = connect().await else {
         return;
     };
     migrated(&pool).await;
@@ -168,11 +167,12 @@ async fn next_channel_seq_is_safe_under_concurrency() {
     assert_eq!(seqs, expected, "no gaps or duplicates under concurrency");
 
     pool.close().await;
+    it_common::drop_test_db(&db_url).await;
 }
 
 #[tokio::test]
 async fn messages_use_channel_seqs_and_fts_matches() {
-    let Some(pool) = connect().await else {
+    let Some((pool, db_url)) = connect().await else {
         return;
     };
     migrated(&pool).await;
@@ -195,6 +195,11 @@ async fn messages_use_channel_seqs_and_fts_matches() {
         .await
         .expect("insert channel");
 
+    // Per-run random prefix (ULID-safe Crockford chars) so re-runs against a
+    // persistent test database never collide — same pattern the sibling tests
+    // use for emails and channel names.
+    let run: String = Uuid::new_v4().simple().to_string().to_uppercase();
+
     // Two messages with seqs from next_channel_seq (as C2 will do).
     for (i, body) in [
         "The quick brown fox jumps over the lazy dog.",
@@ -208,8 +213,8 @@ async fn messages_use_channel_seqs_and_fts_matches() {
             .fetch_one(&pool)
             .await
             .expect("next_channel_seq");
-        // ULID-shaped text id; production ids are 26-char ULIDs.
-        let id = format!("01DECKTESTMSG{i:016}");
+        // 26-char ULID-shaped id; production ids are 26-char ULIDs.
+        let id = format!("01{}{}", &run[..23], i);
         sqlx::query(
             "INSERT INTO messages (id, channel_id, seq, user_id, body)
              VALUES ($1, $2, $3, $4, $5)",
@@ -249,7 +254,7 @@ async fn messages_use_channel_seqs_and_fts_matches() {
         "INSERT INTO messages (id, channel_id, seq, user_id, body)
          VALUES ($1, $2, $3, $4, 'x')",
     )
-    .bind("01DECKTESTDUP0000000000")
+    .bind(format!("01DUP{}", &run[..20]))
     .bind(channel)
     .bind(1i64)
     .bind(user)
@@ -258,4 +263,5 @@ async fn messages_use_channel_seqs_and_fts_matches() {
     assert!(dup.is_err(), "duplicate (channel_id, seq) must be rejected");
 
     pool.close().await;
+    it_common::drop_test_db(&db_url).await;
 }
