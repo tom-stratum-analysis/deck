@@ -144,6 +144,9 @@ export class Api {
     const headers = new Headers(init?.headers);
     const token = this.hooks.accessToken();
     if (token) headers.set("Authorization", `Bearer ${token}`);
+    if (init?.json !== undefined && !headers.has("Content-Type")) {
+      headers.set("Content-Type", "application/json");
+    }
     const res = await fetch(path, {
       ...init,
       headers,
