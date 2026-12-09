@@ -15,5 +15,8 @@ crates/deck-desktop/gen/
 # Logs
 *.log
 
+# CI debug aid: full test output, published to the ci-debug branch on failure.
+/ci-test-output.txt
+
 # Generic env files
 .env

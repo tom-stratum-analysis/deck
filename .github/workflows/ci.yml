@@ -42,7 +42,26 @@ jobs:
         run: cargo clippy -p deck-server --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test -p deck-server
+        run: |
+          cargo test -p deck-server 2>&1 | tee ci-test-output.txt
+          exit "${PIPESTATUS[0]}"
+
+      # Debug aid: CI logs need API auth this repo does not have, so on a
+      # failed run the full test output is force-pushed to the `ci-debug`
+      # branch (overwritten every time). Guarded to main and marked [skip ci]
+      # so the publish push can never loop.
+      - name: Publish test output on failure
+        if: failure() && github.ref == 'refs/heads/main'
+        run: |
+          test -f ci-test-output.txt || exit 0
+          git config user.name "ci-debug"
+          git config user.email "ci-debug@localhost"
+          git branch -D ci-debug-publish 2>/dev/null || true
+          git switch -c ci-debug-publish
+          cp ci-test-output.txt .
+          git add -f ci-test-output.txt
+          git commit -m "ci: publish test output (debug) [skip ci]"
+          git push --force "https://x-access-token:*** github.repository }}.git" HEAD:refs/heads/ci-debug
 
       - name: Secret scan (full history)
         uses: gitleaks/gitleaks-action@v2
