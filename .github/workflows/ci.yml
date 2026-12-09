@@ -3,28 +3,33 @@ name: CI
 on: [push, pull_request]
 
 jobs:
+  # Server CI on ubuntu. Postgres is installed via apt instead of a service
+  # container: GitHub's 'Initialize containers' step (docker create of
+  # postgres:16-alpine) failed with exit 125 on every run — anonymous Docker
+  # Hub pulls from shared runner IPs are rate-limited, making service
+  # containers unreliable. apt install is deterministic and ships the same
+  # major version we target (Postgres 16 on ubuntu-latest).
+  #
+  # The server crate is scoped (-p deck-server): the desktop crate (Tauri/wry)
+  # needs Linux system libraries (webkit2gtk & friends) that this job does not
+  # install; it is compiled and tested by the `desktop` job on Windows.
   ci:
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: deck
-          POSTGRES_PASSWORD: "deck"
-          POSTGRES_DB: deck
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --start-period 10s
-          --timeout 30s
-          --retries 5
     env:
       DECK_TEST_PG_URL: postgres://deck:***@127.0.0.1:5432/deck
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+
+      - name: Install and start Postgres
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql postgresql-client
+          sudo service postgresql start
+          sudo -u postgres psql -c "CREATE USER deck WITH PASSWORD 'deck' CREATEDB;"
+          sudo -u postgres psql -c "CREATE DATABASE deck OWNER deck;"
+          pg_isready -h 127.0.0.1 -p 5432
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -34,10 +39,10 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy -p deck-server --all-targets -- -D warnings
 
       - name: Tests
-        run: cargo test --workspace
+        run: cargo test -p deck-server
 
       - name: Secret scan (full history)
         uses: gitleaks/gitleaks-action@v2
