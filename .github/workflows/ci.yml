@@ -63,14 +63,21 @@ jobs:
           git commit -m "ci: publish test output (debug) [skip ci]"
           git push --force "https://x-access-token:*** github.repository }}.git" HEAD:refs/heads/ci-debug
 
-      # Debug aid (works with read-only workflow permissions): post the
-      # failure excerpt as check-run annotations, which are readable
-      # without authentication.
-      - name: Report test failure as annotation
+      # Debug aid (works with read-only workflow permissions): the default
+      # GITHUB_TOKEN here cannot push branches or use the checks API, so the
+      # failure excerpt goes out as ::error workflow commands, which the
+      # runner turns into annotations readable without authentication.
+      - name: Report test failure as annotations
         if: failure() && github.ref == 'refs/heads/main'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: python3 scripts/ci-failure-report.py
+        run: |
+          if [ ! -f ci-test-output.txt ]; then
+            echo "no test output file; nothing to report"
+            exit 0
+          fi
+          awk '/^failures:/{found=1; next} found && NF' ci-test-output.txt | head -n 45 | while IFS= read -r line; do
+            line=${line//%/%25}
+            printf '::error::%s\n' "$line"
+          done
 
       - name: Secret scan (full history)
         uses: gitleaks/gitleaks-action@v2
