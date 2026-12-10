@@ -20,7 +20,7 @@ services:
       # Inside the compose network Postgres is reachable by service name.
       # deck.env's own DECK_POSTGRES_URL (127.0.0.1) is for native runs;
       # the password is interpolated from deck.env, never stored here.
-      DECK_POSTGRES_URL: postgres://deck:***@postgres:5432/deck
+      DECK_POSTGRES_URL: postgres://deck:${DECK_POSTGRES_PASSWORD}@postgres:5432/deck
     env_file:
       - deck.env
     ports:
